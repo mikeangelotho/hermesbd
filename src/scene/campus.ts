@@ -232,3 +232,24 @@ export function boundsFor(rooms: CampusRoom[]): WorldBounds {
     maxZ: Math.max(...rooms.map(r => r.z + r.depth / 2)),
   };
 }
+
+export function pickRandomCampusStation(
+  wantActive: boolean,
+  usedStationIds: ReadonlySet<string>,
+  options: { excludeId?: string; preferredActivity?: ActivityKind; rng?: () => number } = {},
+): CampusStation | undefined {
+  const rng = options.rng ?? Math.random;
+  const available = CAMPUS_STATIONS.filter(
+    s => !usedStationIds.has(s.spec.id) && isActiveActivity(s.spec.activity) === wantActive,
+  );
+  if (!available.length) return undefined;
+  const preferred = options.preferredActivity
+    ? available.filter(s => s.spec.activity === options.preferredActivity)
+    : [];
+  const basePool = preferred.length ? preferred : available;
+  const distinct = options.excludeId
+    ? basePool.filter(s => s.spec.id !== options.excludeId)
+    : basePool;
+  const pool = distinct.length ? distinct : basePool;
+  return pool[Math.floor(rng() * pool.length)];
+}

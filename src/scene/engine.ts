@@ -6,10 +6,11 @@ import { cursorAt, scanSeconds } from './tape.ts';
 import { actorHasSceneCue, createTapeCues, inCueWindow } from './tape-cues.ts';
 import { Assets, createRoom, type RoomModel } from './room.ts';
 import { Character } from './character.ts';
+import { type CampusStation } from './layout.ts';
 import { createCourtyard } from './courtyard.ts';
 import { createCampusInterior } from './campus-interior.ts';
 import { pixelRatioFor } from './camera.ts';
-import { planCampus, boundsFor, ROOM_TITLES, type CampusView } from './campus.ts';
+import { planCampus, boundsFor, pickRandomCampusStation, ROOM_TITLES, type CampusView } from './campus.ts';
 import { campusCamera } from './campus-camera.ts';
 import { PALETTE as P } from './palette.ts';
 import { createMemoryField } from './memory-field.ts';
@@ -180,6 +181,32 @@ export function createOffice(
     desiredTarget = new THREE.Vector3(),
     prevCameraPos = new THREE.Vector3(),
     prevCameraQuat = new THREE.Quaternion();
+  interface RoamEntry {
+    station: CampusStation;
+    active: boolean;
+    preferredActivity?: OfficeAgent['activityKind'];
+    nextAt: number;
+  }
+  const roamAssignments = new Map<string, RoamEntry>();
+  const isActiveState = (state: OfficeAgent['state']) =>
+    state === 'working' || state === 'waiting' || state === 'blocked';
+  const nextRoamDelay = () => 20 + Math.random() * 20;
+
+  function syncScreens() {
+    rooms.forEach(room => {
+      for (const screen of room.screens) screen.material = room.screenOff;
+    });
+    characters.forEach(c => {
+      if (!isActiveState(c.agent.state) || c.seat.screenIndex === undefined) return;
+      const roomId = roamAssignments.get(c.agent.id)?.station.roomId
+        ?? (c.seat.zone ? `${c.seat.zone}-0` : undefined);
+      const room = roomId ? rooms.get(roomId) : undefined;
+      if (room && room.screens[c.seat.screenIndex]) {
+        room.screens[c.seat.screenIndex].material = room.screenOn;
+      }
+    });
+  }
+
   let flying = false,
     labelsAt = -Infinity,
     previousSource: RosterSource | undefined,
@@ -339,7 +366,7 @@ export function createOffice(
     prevCameraPos.copy(camera.position);
     prevCameraQuat.copy(camera.quaternion);
     const orbitChanged = controls.update();
-    if (!orbitChanged && !flying && prevCameraPos.distanceToSquared(camera.position) < 1e-24) {
+    if (!orbitChanged && !flying) {
       camera.position.copy(prevCameraPos);
       camera.quaternion.copy(prevCameraQuat);
     }
@@ -369,7 +396,29 @@ export function createOffice(
     const activeCursor = cursorActive && !reduced() ? cursor : null;
     characters.forEach(c => {
       const walking = c.path.length > 0;
-      const onTape = sampled(c.agent.id) && (replayMode || !walking);
+      if (!walking && !replayMode && !reduced() && lastSource === 'office') {
+        const roam = roamAssignments.get(c.agent.id);
+        if (roam && ambientTime >= roam.nextAt) {
+          const usedIds = new Set<string>();
+          roamAssignments.forEach((entry, id) => {
+            if (id !== c.agent.id) usedIds.add(entry.station.spec.id);
+          });
+          const nextStation = pickRandomCampusStation(roam.active, usedIds, {
+            excludeId: roam.station.spec.id,
+          });
+          if (nextStation) {
+            roam.station = nextStation;
+            roam.nextAt = ambientTime + nextRoamDelay();
+            const nextSeat = { ...nextStation.seat, activity: nextStation.spec.activity };
+            c.updateSeat({ ...c.agent, activityKind: nextStation.spec.activity }, nextSeat, false);
+            syncScreens();
+            dirty = true;
+          } else {
+            roam.nextAt = ambientTime + nextRoamDelay();
+          }
+        }
+      }
+      const onTape = sampled(c.agent.id) && (replayMode || c.path.length === 0);
       const tracking = !onTape && c.lookAtCursor(activeCursor, camera);
       if (onTape) c.poseAt(atMs, reduced());
       else c.tick(ambientTime, dt, reduced());
@@ -490,6 +539,10 @@ export function createOffice(
       );
       spherical.theta += e.key === 'ArrowLeft' ? -0.1 : 0.1;
       camera.position.copy(controls.target).add(new THREE.Vector3().setFromSpherical(spherical));
+      const damping = controls.enableDamping;
+      controls.enableDamping = false;
+      controls.update();
+      controls.enableDamping = damping;
       dirty = true;
       e.preventDefault();
     }
@@ -551,18 +604,60 @@ export function createOffice(
         if (!nextIds.has(id)) {
           c.dispose();
           characters.delete(id);
+          roamAssignments.delete(id);
         }
-      });
-
-      rooms.forEach(room => {
-        for (const screen of room.screens) screen.material = room.screenOff;
       });
 
       const canWalkSpawn =
         seededOffice && previousSource === 'office' && source === 'office' && !replayMode && !reduced();
+      const roamLive = source === 'office' && !replayMode && !reduced();
+      const usedStations = new Set<string>();
+      if (roamLive) {
+        roamAssignments.forEach((entry, id) => {
+          const assignment = plan.assignments.find(x => x.agent.id === id);
+          if (
+            assignment &&
+            entry.active === isActiveState(assignment.agent.state) &&
+            entry.preferredActivity === assignment.agent.activityKind &&
+            !usedStations.has(entry.station.spec.id)
+          ) {
+            usedStations.add(entry.station.spec.id);
+          } else {
+            roamAssignments.delete(id);
+          }
+        });
+      } else {
+        roamAssignments.clear();
+      }
 
       for (const assignment of plan.assignments) {
-        const { agent, slot, roomId, seat } = assignment;
+        let { agent, slot, seat } = assignment;
+        if (roamLive) {
+          let entry = roamAssignments.get(agent.id);
+          if (!entry) {
+            const wantActive = isActiveState(agent.state);
+            const existingChar = characters.get(agent.id);
+            const station = pickRandomCampusStation(wantActive, usedStations, {
+              excludeId: existingChar?.seat.id,
+              preferredActivity: agent.activityKind,
+            });
+            if (station) {
+              usedStations.add(station.spec.id);
+              entry = {
+                station,
+                active: wantActive,
+                preferredActivity: agent.activityKind,
+                nextAt: ambientTime + nextRoamDelay(),
+              };
+              roamAssignments.set(agent.id, entry);
+            }
+          }
+          if (entry) {
+            slot = entry.station.slot;
+            seat = { ...entry.station.seat, activity: entry.station.spec.activity };
+            agent = { ...agent, activityKind: entry.station.spec.activity };
+          }
+        }
         const instant = reduced() || (replayMode && sampled(agent.id));
         const existing = characters.get(agent.id);
         if (existing) {
@@ -584,16 +679,8 @@ export function createOffice(
           characters.set(agent.id, c);
           charactersGroup.add(c.root);
         }
-        if (
-          seat.screenIndex !== undefined &&
-          ['working', 'waiting', 'blocked'].includes(agent.state)
-        ) {
-          const room = rooms.get(roomId);
-          if (room && room.screens[seat.screenIndex]) {
-            room.screens[seat.screenIndex].material = room.screenOn;
-          }
-        }
       }
+      syncScreens();
 
       if (source === 'office' && plan.assignments.length > 0) seededOffice = true;
 

@@ -59,11 +59,11 @@ test('live agents walk in when spawned, walk between tools even with live tape, 
   expect(spawnPos.z).toBeGreaterThan(17.5);
   expect(spawnPos.pose).toBeNull();
 
-  // Wait until spawned agent reaches its synthesis desk (z < 17)
+  // Wait until spawned agent reaches its active workstation (all active stations have z <= 18.1 vs entrance z ~ 20.2)
   await expect.poll(async () => page.evaluate(id => {
     const list = JSON.parse(window.cameraTest.canvas.dataset.assignments ?? '[]');
     return list.find((item: { id: string }) => item.id === id)?.z ?? 99;
-  }, spawnedId), { timeout: 10_000 }).toBeLessThan(17);
+  }, spawnedId), { timeout: 10_000 }).toBeLessThan(18.5);
 
   // 3) Switching tool/activity EVEN WITH live tape (rate = 1) walks instead of teleporting
   const deskPos = await page.evaluate(id => {

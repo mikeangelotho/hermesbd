@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { ActivityKind, OfficeAgent, Team } from '../src/domain/types.ts';
-import { boundsFor, planCampus, SWARM_ORDER } from '../src/scene/campus.ts';
-import { STATION_FOR_ACTIVITY } from '../src/scene/layout.ts';
+import { boundsFor, pickRandomCampusStation, planCampus, SWARM_ORDER } from '../src/scene/campus.ts';
+import { CAMPUS_STATIONS, STATION_FOR_ACTIVITY } from '../src/scene/layout.ts';
 
 const teams: Team[] = ['general', 'studio', 'development', 'game', 'science'];
 
@@ -126,4 +126,25 @@ test('multi-activity planner matches home stations, routes cross-hall specialist
   assert.equal(byId.get('gen-ops')!.seat.kind, 'ops');
   assert.equal(byId.get('game-lookout')!.roomId, 'game-0');
   assert.equal(byId.get('game-lookout')!.seat.kind, 'lookout');
+});
+
+test('pickRandomCampusStation spreads agents across all 5 zones and avoids used or current stations', () => {
+  const used = new Set<string>();
+  const roomsSeen = new Set<string>();
+  const activeCount = CAMPUS_STATIONS.filter(s => ['desk', 'rack', 'prism', 'archive', 'holotable', 'ops'].includes(s.spec.kind)).length;
+  for (let i = 0; i < activeCount; i++) {
+    const picked = pickRandomCampusStation(true, used, { rng: () => (i * 0.37) % 1 });
+    assert.ok(picked);
+    assert.equal(used.has(picked.spec.id), false);
+    used.add(picked.spec.id);
+    roomsSeen.add(picked.roomId);
+  }
+  assert.equal(used.size, activeCount);
+  assert.equal(roomsSeen.size, 5, 'random workstation selection utilizes all 5 campus zones');
+
+  const first = pickRandomCampusStation(true, new Set(), { preferredActivity: 'tool', rng: () => 0 })!;
+  const second = pickRandomCampusStation(true, new Set(), { preferredActivity: 'tool', excludeId: first.spec.id, rng: () => 0 })!;
+  assert.equal(first.spec.kind, 'rack');
+  assert.equal(second.spec.kind, 'rack');
+  assert.notEqual(second.spec.id, first.spec.id);
 });
