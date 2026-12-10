@@ -309,3 +309,75 @@ test.describe('portrait editor', () => {
     expect(result.violations.map(v=>({id:v.id,targets:v.nodes.map(n=>n.target)}))).toEqual([]);
   });
 });
+
+test('varied recorded activities render the activity lane, coarse summary, and selectable actor pills with zero leaks or WCAG violations', async ({ page }) => {
+  const end = Math.floor(Date.now() / 1000) * 1000;
+  const reasoningActor: TraceActor = { id: `p-${'1'.repeat(32)}`, kind: 'session', team: 'science', state: 'working', signal: 'presence', activity: 'reasoning' };
+  const researchActor: TraceActor = { id: `p-${'2'.repeat(32)}`, kind: 'session', team: 'science', state: 'working', signal: 'presence', activity: 'research' };
+  const toolActor: TraceActor = { id: `p-${'3'.repeat(32)}`, kind: 'session', team: 'development', state: 'working', signal: 'tool', activity: 'tool' };
+  const leadActor: TraceActor = { id: `p-${'4'.repeat(32)}`, kind: 'session', team: 'general', state: 'working', signal: 'presence', activity: 'synthesis' };
+  const collabActor: TraceActor = { id: `p-${'5'.repeat(32)}`, kind: 'subagent', team: 'general', state: 'working', signal: 'presence', activity: 'collab', parentId: leadActor.id };
+  const loungeActor: TraceActor = { id: `r-${'6'.repeat(32)}`, kind: 'profile', team: 'studio', state: 'idle', signal: 'presence', activity: 'lounge' };
+
+  const frames: TraceFrame[] = [
+    { atMs: end - 90_000, coverage: 'verified', actors: [reasoningActor, researchActor, toolActor, leadActor, collabActor, loungeActor] },
+    { atMs: end - 45_000, coverage: 'verified', actors: [loungeActor] },
+    { atMs: end, coverage: 'verified', actors: [leadActor, reasoningActor] },
+  ];
+  const window: TraceWindow = { version: 1, startMs: end - hour, endMs: end, cadenceMs: cadence, firstMs: end - 90_000, lastMs: end, frames };
+  await page.route('**/api/office', route => route.fulfill({ json: officeStatus(end) }));
+  await page.route('**/api/office/history*', route => route.fulfill({ json: window }));
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+
+  await page.goto('/?view=editor&team=all');
+  const editor = page.getByRole('region', { name: 'Braindance editor' });
+  await expect(editor).toBeVisible();
+  await expect(page.getByTestId('scene-status')).toHaveText('ready', { timeout: 20000 });
+
+  const lanes = editor.getByTestId('trace-lanes');
+  await expect(lanes.getByTestId('trace-lane-activity').locator('[data-signal]')).toHaveAttribute('d', /\d/);
+  const activityBands = await lanes.evaluate((node, hourMs) => {
+    const path = node.querySelector<SVGPathElement>('[data-testid="trace-lane-activity"] [data-signal]')!;
+    const presence = node.querySelector<SVGPathElement>('[data-testid="trace-lane-presence"] [data-signal]')!;
+    const at = (el: SVGPathElement, offset: number) => el.isPointInFill(new DOMPoint((1 + offset / hourMs) * 1000, 5));
+    return {
+      busyActivity: at(path, -80_000),
+      restOnlyActivity: at(path, -35_000),
+      restOnlyPresence: at(presence, -35_000),
+    };
+  }, hour);
+  expect(activityBands).toEqual({ busyActivity: true, restOnlyActivity: false, restOnlyPresence: true });
+
+  const range = editor.getByRole('slider', { name: 'Recording time', exact: true });
+  await range.fill(String(end - 90_000));
+
+  const summary = editor.getByTestId('trace-activity-summary');
+  await expect(summary).toBeVisible();
+  for (const badge of ['Drafting output ×1', 'Running tools ×1', 'Reasoning pass ×1', 'Context scan ×1', 'Swarm sync ×1', 'Lounge break ×1']) {
+    await expect(summary).toContainText(badge);
+  }
+
+  const actorStrip = editor.getByTestId('trace-actors');
+  await expect(actorStrip).toBeVisible();
+  await expect(actorStrip.getByTestId('trace-actor-pill')).toHaveCount(6);
+  const hudText = await editor.innerText();
+  for (const raw of [reasoningActor.id, researchActor.id, toolActor.id, leadActor.id, collabActor.id, loungeActor.id]) {
+    expect(hudText).not.toContain(raw);
+  }
+
+  const reasoningPill = actorStrip.getByRole('button', { name: /Session 111111.*Reasoning pass.*Logic prism/ });
+  const researchPill = actorStrip.getByRole('button', { name: /Session 222222.*Context scan.*Memory stacks/ });
+  await expect(reasoningPill).toHaveAttribute('aria-pressed', 'false');
+  await reasoningPill.click();
+  await expect(reasoningPill).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+
+  const axe = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']).analyze();
+  expect(axe.violations.map(v => ({ id: v.id, targets: v.nodes.map(n => n.target) }))).toEqual([]);
+
+  await researchPill.click();
+  await expect(reasoningPill).toHaveAttribute('aria-pressed', 'false');
+  await expect(researchPill).toHaveAttribute('aria-pressed', 'true');
+  await researchPill.click();
+  await expect(researchPill).toHaveAttribute('aria-pressed', 'false');
+});

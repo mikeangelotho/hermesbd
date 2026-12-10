@@ -1,12 +1,23 @@
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
-import { TRACE_HOLD_MS, type TraceFrame, type TraceWindow } from '../domain/trace.ts';
+import {
+  resolveActorActivity,
+  summarizeFrameActivities,
+  TRACE_HOLD_MS,
+  traceLabel,
+  type TraceFrame,
+  type TraceWindow,
+} from '../domain/trace.ts';
 import type { Coverage } from '../domain/display.ts';
+import { ACTIVITY_LABELS, ACTIVITY_STATIONS, isActiveActivity, TEAM_LABELS } from '../domain/types.ts';
 import type { TracePlayer } from '../lib/trace-player.ts';
 import { Icon } from './Icon.tsx';
 import './trace-editor.css';
 
 const channels = [
-  { key: 'presence', label: 'Presence' }, { key: 'tools', label: 'Tool pulses' }, { key: 'links', label: 'Links' },
+  { key: 'presence', label: 'Presence' },
+  { key: 'tools', label: 'Tool pulses' },
+  { key: 'links', label: 'Links' },
+  { key: 'activity', label: 'Activity' },
 ] as const;
 const speeds = [0.5, 1, 2, 4, 16];
 const ticks = [0, 0.25, 0.5, 0.75, 1];
@@ -30,7 +41,7 @@ function bandPath(runs: Run[]) {
   return runs.map(({ left, right, height }) => `M${left} ${5-height/2}H${right}v${height}H${left}Z`).join('');
 }
 function score(w: TraceWindow | null) {
-  const known: Run[] = [], partial: Run[] = [], presence: Run[] = [], links: Run[] = [], tools: string[] = [];
+  const known: Run[] = [], partial: Run[] = [], presence: Run[] = [], links: Run[] = [], activity: Run[] = [], tools: string[] = [];
   if (w && w.endMs > w.startMs) {
     const x = (ms: number) => +((ms-w.startMs)/(w.endMs-w.startMs)*1000).toFixed(3);
     w.frames.forEach((frame, i) => {
@@ -40,13 +51,24 @@ function score(w: TraceWindow | null) {
       extend(known, left, right, 10);
       if (frame.coverage === 'partial') extend(partial, left, right, 10);
       const count = frame.actors.length, linkCount = frame.actors.filter(a => a.parentId).length;
+      const resolved = frame.actors.map(a => resolveActorActivity(a, frame.actors));
+      const activeCount = resolved.filter(isActiveActivity).length;
+      const focusModes = new Set(resolved.filter(k => isActiveActivity(k) && k !== 'synthesis')).size;
       if (count) extend(presence, left, right, Math.min(9, 3+count*1.5));
       if (linkCount) extend(links, left, right, Math.min(9, 3+linkCount*1.5));
+      if (activeCount) extend(activity, left, right, Math.min(9, 3+activeCount*1.25+focusModes*0.8));
       // A counter increase is a sampled event, not continuous tool use across the hold interval.
       if (frame.atMs >= w.startMs && frame.actors.some(a => a.signal === 'tool')) tools.push(`M${left} 1v8`);
     });
   }
-  return { known: bandPath(known), partial: bandPath(partial), presence: bandPath(presence), links: bandPath(links), tools: tools.join('') };
+  return {
+    known: bandPath(known),
+    partial: bandPath(partial),
+    presence: bandPath(presence),
+    links: bandPath(links),
+    activity: bandPath(activity),
+    tools: tools.join(''),
+  };
 }
 function describe(frame: TraceFrame) {
   const n = frame.actors.length, pulses = frame.actors.filter(a => a.signal === 'tool').length, links = frame.actors.filter(a => a.parentId).length;
@@ -82,24 +104,41 @@ function Score(props: { player: TracePlayer; window: TraceWindow | null; valueTe
         }}
         onInput={event => p.seek(event.currentTarget.valueAsNumber)}/>
     </div>
-    <span class="sr-only" id="trace-range-help">Scrub the recorded hour. Arrow keys move one second. Tracks show presence, tool pulses and observed links. Hatching means no observation.</span>
+    <span class="sr-only" id="trace-range-help">Scrub the recorded hour. Arrow keys move one second. Tracks show presence, tool pulses, observed links, and active station focus. Hatching means no observation.</span>
   </div>;
 }
 
-export function TraceEditor(props: { player: TracePlayer; liveCoverage: Coverage; savedStatusMs: number | null; onClose: () => void }) {
+export function TraceEditor(props: {
+  player: TracePlayer;
+  liveCoverage: Coverage;
+  savedStatusMs: number | null;
+  selected?: string | null;
+  onSelect?: (id: string) => void;
+  onClose: () => void;
+}) {
   const p = props.player;
   const [speed, setSpeed] = createSignal(1);
   const [archiveOpen, setArchiveOpen] = createSignal(false), [readingHour, setReadingHour] = createSignal(false);
   const [endInput, setEndInput] = createSignal(''), [maxInput, setMaxInput] = createSignal('');
+  const [compactViewport, setCompactViewport] = createSignal(
+    typeof window !== 'undefined' && window.innerWidth <= 610 && window.innerHeight <= 640,
+  );
   let root!: HTMLElement, archiveButton!: HTMLButtonElement, dateInput: HTMLInputElement | undefined;
   onMount(() => {
     root.focus({ preventScroll: true });
+    const onResize = () => setCompactViewport(window.innerWidth <= 610 && window.innerHeight <= 640);
+    onResize();
+    window.addEventListener('resize', onResize);
     // This HUD describes the existing camera control only while its usual Team controls are hidden.
     const canvas = root.closest('main')?.querySelector('canvas');
-    if (!canvas) return;
-    const previous = canvas.getAttribute('aria-labelledby');
-    canvas.setAttribute('aria-labelledby', 'trace-scene-name');
-    onCleanup(() => { if (previous === null) canvas.removeAttribute('aria-labelledby'); else canvas.setAttribute('aria-labelledby', previous); });
+    const previous = canvas?.getAttribute('aria-labelledby') ?? null;
+    canvas?.setAttribute('aria-labelledby', 'trace-scene-name');
+    onCleanup(() => {
+      window.removeEventListener('resize', onResize);
+      if (!canvas) return;
+      if (previous === null) canvas.removeAttribute('aria-labelledby');
+      else canvas.setAttribute('aria-labelledby', previous);
+    });
   });
   const second = createMemo(() => Math.floor(p.cursorMs()/1000)*1000);
   const saved = createMemo(() => p.live() && !!p.error() && !p.frame() && props.savedStatusMs !== null);
@@ -134,7 +173,40 @@ export function TraceEditor(props: { player: TracePlayer; liveCoverage: Coverage
     if (!f || f.coverage === 'unknown') return f ? 'Activity unverified' : 'Recording gap · No sample';
     return describe(f);
   });
-  const valueText = () => p.window() ? `${date()}, ${stamp()}, local time. ${sample()}` : 'No recording loaded';
+  const currentFrame = createMemo(() => {
+    if (!fullWindow() || beforeFirst()) return null;
+    const f = p.frame();
+    return f && f.coverage !== 'unknown' ? f : null;
+  });
+  const activityItems = createMemo(() => summarizeFrameActivities(currentFrame()));
+  const visibleActors = createMemo(() => {
+    const f = currentFrame();
+    if (!f || !f.actors.length) return [];
+    const limit = compactViewport() ? 4 : 8;
+    const entries = f.actors.map(actor => {
+      const kind = resolveActorActivity(actor, f.actors);
+      return {
+        id: actor.id,
+        team: actor.team,
+        label: traceLabel(actor),
+        activityLabel: ACTIVITY_LABELS[kind],
+        stationLabel: ACTIVITY_STATIONS[kind],
+        active: isActiveActivity(kind),
+      };
+    });
+    if (entries.length <= limit) return entries;
+    const slice = entries.slice(0, limit);
+    if (props.selected && !slice.some(a => a.id === props.selected)) {
+      const chosen = entries.find(a => a.id === props.selected);
+      if (chosen) return [...slice.slice(0, limit - 1), chosen];
+    }
+    return slice;
+  });
+  const extraActorCount = createMemo(() => Math.max(0, (currentFrame()?.actors.length ?? 0) - visibleActors().length));
+  const summaryText = createMemo(() => activityItems().map(item => `${item.label} ${item.count}`).join(', '));
+  const valueText = () => p.window()
+    ? `${date()}, ${stamp()}, local time. ${sample()}${summaryText() ? `. ${summaryText()}` : ''}`
+    : 'No recording loaded';
   const shuttle = () => p.live() ? mode() === 'Live head' ? 'Following head' : mode() === 'Recorded head' ? 'Latest recording' : 'No playback'
     : !p.rate() ? 'Paused' : `${p.rate()<0?'Reverse':'Forward'} · ${Math.abs(p.rate())}×`;
   function play(direction: number) { if (allowed()) p.play(direction*speed()); }
@@ -191,6 +263,15 @@ export function TraceEditor(props: { player: TracePlayer; liveCoverage: Coverage
         <label class="trace-speed"><span class="sr-only">Playback speed</span><select value={speed()} disabled={!allowed()} onChange={e => changeSpeed(Number(e.currentTarget.value))}><For each={speeds}>{s => <option value={s}>{s}×</option>}</For></select><Icon name="chevron" size={13}/></label>
       </div>
       <div class="trace-observation"><span class="trace-shuttle-state" data-testid="trace-shuttle-state">{shuttle()}</span><p data-testid="trace-sample">{sample()}</p>
+        <Show when={activityItems().length > 0}>
+          <div class="trace-activity-summary" data-testid="trace-activity-summary">
+            <For each={activityItems()}>{item =>
+              <span class={`trace-activity-chip ${item.active ? 'is-active' : 'is-rest'}`} title={item.station}>
+                {item.label} <b>×{item.count}</b>
+              </span>
+            }</For>
+          </div>
+        </Show>
         <small class="trace-scene-advice" role="status">3D view unavailable. The recording controls still work.</small>
         <Show when={readingHour() || (p.window() && p.error())}><small class="trace-notice" role="status">{readingHour() ? 'Loading saved hour…' : p.error()}</small></Show></div>
       <div class="trace-guide"><span class="trace-gap-legend" title="Hatched spans have no observation"><i aria-hidden="true"/>No sample</span><small>Scene cues are illustrative</small></div>
@@ -198,6 +279,27 @@ export function TraceEditor(props: { player: TracePlayer; liveCoverage: Coverage
         <button ref={archiveButton} class="trace-archive-toggle" type="button" aria-label="Browse archive" aria-expanded={archiveOpen()} aria-controls={archiveOpen() ? 'trace-archive' : undefined} onClick={toggleArchive}><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M2 3h4l2 2h6v8H2zM4 8h8"/></svg>Archive</button>
         <button class="trace-live" type="button" onClick={() => { setArchiveOpen(false); p.goLive(); }}><i aria-hidden="true"/>Return to live</button>
       </div>
+      <Show when={!archiveOpen() && visibleActors().length > 0}>
+        <div class="trace-actors" data-testid="trace-actors" role="group" aria-label="Observed actors">
+          <For each={visibleActors()}>{actor =>
+            <button
+              type="button"
+              class={`trace-actor ${actor.active ? 'is-active' : 'is-rest'}`}
+              data-testid="trace-actor-pill"
+              aria-pressed={props.selected === actor.id}
+              title={`${actor.label} · ${TEAM_LABELS[actor.team]} · ${actor.activityLabel} (${actor.stationLabel})`}
+              onClick={() => props.onSelect?.(actor.id)}
+            >
+              <i class={`trace-team-dot team-${actor.team}`} aria-hidden="true"/>
+              <span class="trace-actor-copy">
+                <span class="trace-actor-name">{actor.label}</span>
+                <span class="trace-actor-detail">{actor.activityLabel}<span class="trace-actor-station"> · {actor.stationLabel}</span></span>
+              </span>
+            </button>
+          }</For>
+          <Show when={extraActorCount() > 0}><span class="trace-actor-more">+{extraActorCount()} more</span></Show>
+        </div>
+      </Show>
       <Show when={archiveOpen()}><form id="trace-archive" class="trace-archive" data-testid="trace-archive" aria-label="Recording archive" onSubmit={loadHour}>
         <label for="trace-hour">Hour ending (local time)</label>
         <div class="trace-archive-pick"><input id="trace-hour" ref={dateInput} type="datetime-local" required min={first() !== null ? localMinute(first()!) : undefined} max={maxInput()} value={endInput()} onInput={e => setEndInput(e.currentTarget.value)}/><button type="submit">Load hour</button></div>

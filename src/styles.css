@@ -136,9 +136,10 @@
   .panel-content .compact-copy { font-size:11px; }
   .connection-line { display:flex; align-items:center; gap:7px; font-size:12px; margin-bottom:12px; }
   .status-facts { margin:0 0 13px; }
-  .status-facts > div { display:flex; justify-content:space-between; align-items:baseline; gap:15px; border-bottom:1px solid var(--line); padding:9px 0; }
-  .status-facts dt { color:var(--secondary); font-size:10px; }
-  .status-facts dd { margin:0; font:10px var(--mono); }
+  .status-facts > div,.inspector-facts > div { display:flex; justify-content:space-between; align-items:baseline; gap:15px; border-bottom:1px solid var(--line); padding:9px 0; }
+  .status-facts dt,.inspector-facts span { color:var(--secondary); font-size:10px; }
+  .status-facts dd,.inspector-facts strong { margin:0; font:10px var(--mono); color:var(--ink); font-weight:400; }
+  .inspector-facts { margin:0 0 13px; }
   .panel-content .panel-notice { background:#151e33; color:#c7d9f4; border-radius:5px; padding:11px; font-size:11px; margin-top:12px; }
   .icon-legend { display:grid; grid-template-columns:1fr 1fr; gap:14px; margin:5px 0 20px; }
   .icon-legend > span { display:flex; align-items:center; gap:10px; color:var(--ink); font-size:11px; }

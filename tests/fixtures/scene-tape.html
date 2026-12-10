@@ -26,7 +26,7 @@ const dispose = render(() => createComponent(OfficeScene, {
 }), document.getElementById('root'));
 const canvas = document.querySelector('.scene-mount canvas');
 const initialCanvas = canvas;
-const roster = (actors, atMs) => actors.map(a => ({ id: a.id, team: a.team, state: a.state, name: 'Fixture only', role: 'Fixture', activity: 'Not a caption', observedAt: new Date(atMs).toISOString() }));
+const roster = (actors, atMs) => actors.map(a => ({ id: a.id, team: a.team, state: a.state, ...(a.activity ? { activityKind: a.activity } : {}), name: 'Fixture only', role: 'Fixture', activity: 'Not a caption', observedAt: new Date(atMs).toISOString() }));
 const matrices = (node) => { const out = []; node.traverse(o => out.push([o.name, ...o.matrix.elements])); return out; };
 function view() {
   const figures = {};

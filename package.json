@@ -6,6 +6,13 @@
   "scripts": {
     "desktop": "node scripts/desktop.mjs",
     "mesh": "node scripts/mesh.mjs",
+    "serve": "node scripts/office-service.mjs",
+    "service:install": "node scripts/install-windows-task.mjs install",
+    "service:start": "node scripts/install-windows-task.mjs start",
+    "service:stop": "node scripts/install-windows-task.mjs stop",
+    "service:restart": "node scripts/install-windows-task.mjs restart",
+    "service:status": "node scripts/install-windows-task.mjs status",
+    "service:uninstall": "node scripts/install-windows-task.mjs uninstall",
     "dev": "vite --host 127.0.0.1 --port 3010 --strictPort",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 3010 --strictPort",

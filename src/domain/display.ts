@@ -1,10 +1,18 @@
 import { effectiveState } from './state.ts';
-import type { OfficeAgent, OfficeParticipant, OfficeSnapshot } from './types.ts';
+import {
+  ACTIVITY_LABELS,
+  ACTIVITY_STATIONS,
+  fallbackActivityFor,
+  type ActivityKind,
+  type OfficeAgent,
+  type OfficeParticipant,
+  type OfficeSnapshot,
+} from './types.ts';
 
 export type Coverage = 'verified' | 'partial' | 'unknown';
 
 function unknownProfile(agent: OfficeAgent): OfficeAgent {
-  const { activeSessions: _count, ...identity } = agent;
+  const { activeSessions: _count, activityKind: _kind, ...identity } = agent;
   return { ...identity, state: 'offline', activity: 'Activity unknown.' };
 }
 
@@ -50,4 +58,14 @@ export function participantFacts(id: string | null, participants: OfficeParticip
     parent: person.parentId || person.kind === 'subagent' ? parent?.name ?? 'Not observed' : null,
     children: participants.filter(row => row.parentId === person.id).length,
   };
+}
+
+/** Coarse, non-sensitive station and activity readout; never fabricates a live station when offline. */
+export function agentActivityFacts(
+  agent: OfficeAgent,
+  mode: OfficeSnapshot['mode'],
+): { kind: ActivityKind; label: string; station: string } | null {
+  if (mode !== 'demo' && agent.state === 'offline') return null;
+  const kind = agent.activityKind ?? fallbackActivityFor(agent.id, agent.team, agent.state);
+  return { kind, label: ACTIVITY_LABELS[kind], station: ACTIVITY_STATIONS[kind] };
 }

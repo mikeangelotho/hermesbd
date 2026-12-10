@@ -205,3 +205,50 @@ test('a busy recorded room uses a bounded pool of readable cues and one verified
   const evidence={plain:{calls:plain.calls,triangles:plain.triangles},active:{calls:busy.calls,triangles:busy.triangles},labels:busy.captions};
   await writeFile(info.outputPath('cue-budget.json'),JSON.stringify(evidence));
 });
+
+test('scrubbing an actor across recorded activities moves between specialist stations without moving the camera and rewinds to the exact pose', async ({page}) => {
+  const specialist: TraceActor = { id: `p-${'7'.repeat(32)}`, kind: 'session', team: 'science', state: 'working', signal: 'presence', activity: 'synthesis' };
+  const initial = await show(page, point(start, [specialist], 0, start));
+  await page.evaluate(() => window.sceneTape.motion(true));
+  const canvas = page.getByTestId('scene-canvas');
+  await canvas.press('ArrowRight');
+  await canvas.press('+');
+  await expect.poll(async () => (await page.evaluate(() => window.sceneTape.view())).camera.at(-1)).toBeGreaterThan(1);
+  await expect.poll(async () => (await page.evaluate(() => window.sceneTape.view())).camera.slice(0, 16)).not.toEqual(initial.camera.slice(0, 16));
+
+  const stepSynthesis = await show(page, point(start + 1_000, [{ ...specialist, activity: 'synthesis', signal: 'presence' }], 0, start));
+  const assignmentOf = () => page.evaluate(id => JSON.parse(window.sceneTape.canvas.dataset.assignments ?? '[]').find((a: { id: string }) => a.id === id), specialist.id);
+  const deskAssign = await assignmentOf();
+  expect(deskAssign.seat).toBe('desk');
+
+  const stepTool = await show(page, point(start + 16_000, [{ ...specialist, activity: 'tool', signal: 'tool' }], 0, start + 15_000));
+  const rackAssign = await assignmentOf();
+  expect(rackAssign.seat).toBe('rack');
+
+  const stepReasoning = await show(page, point(start + 31_000, [{ ...specialist, activity: 'reasoning', signal: 'presence' }], 0, start + 30_000));
+  const prismAssign = await assignmentOf();
+  expect(prismAssign.seat).toBe('prism');
+
+  const stepResearch = await show(page, point(start + 46_000, [{ ...specialist, activity: 'research', signal: 'presence' }], 0, start + 45_000));
+  const archiveAssign = await assignmentOf();
+  expect(archiveAssign.seat).toBe('archive');
+
+  const stations = [deskAssign, rackAssign, prismAssign, archiveAssign];
+  for (let i = 0; i < stations.length; i++) {
+    for (let j = i + 1; j < stations.length; j++) {
+      expect(Math.hypot(stations[i].x - stations[j].x, stations[i].z - stations[j].z), `distinct station positions ${stations[i].seat} vs ${stations[j].seat}`).toBeGreaterThan(1);
+    }
+  }
+  for (const step of [stepTool, stepReasoning, stepResearch]) {
+    expect(step.camera, 'station transitions never hijack a manually orbited camera').toEqual(stepSynthesis.camera);
+    expect(step.persistent, 'canvas is never rebuilt across station changes').toBe(true);
+    expect(step.figures[specialist.id].parts).not.toEqual(stepSynthesis.figures[specialist.id].parts);
+  }
+
+  const rewound = await show(page, point(start + 1_000, [{ ...specialist, activity: 'synthesis', signal: 'presence' }], 0, start));
+  expect((await assignmentOf()).seat).toBe('desk');
+  expect(rewound.camera).toEqual(stepSynthesis.camera);
+  expect(rewound.persistent).toBe(true);
+  expect(rewound.figures[specialist.id].head).toEqual(stepSynthesis.figures[specialist.id].head);
+  expect(rewound.figures[specialist.id].parts).toEqual(stepSynthesis.figures[specialist.id].parts);
+});

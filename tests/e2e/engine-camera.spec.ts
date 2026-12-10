@@ -49,8 +49,9 @@ test('one-for-one turnover in the same room preserves the actual zoom, orbit, an
   expect(after).toEqual(manual);
 });
 
-test('opening an annex for another team does not reframe a manually focused room', async ({ page }) => {
+test('surging another team past 10 agents spawns no annex and preserves a manually focused zone', async ({ page }) => {
   const general = worker('one'), studio = Array.from({ length: 11 }, (_, i) => worker(`studio-${i}`, 'studio'));
+  expect(planCampus([general]).bounds).toEqual(planCampus([general, ...studio]).bounds);
   const result = await page.evaluate(({ general, studio }) => {
     const { office, controls, canvas, pose } = window.cameraTest;
     office.setMotion(false); office.update([general]); office.focus('general');
@@ -59,7 +60,7 @@ test('opening an annex for another team does not reframe a manually focused room
     office.update([general, ...studio]);
     return { manual, after: pose(), rooms: canvas.dataset.rooms, focus: canvas.dataset.focus };
   }, { general, studio });
-  expect([result.focus, result.rooms]).toEqual(['general', '6']);
+  expect([result.focus, result.rooms]).toEqual(['general', '5']);
   expect(result.after).toEqual(result.manual);
 });
 
@@ -131,21 +132,28 @@ test('first layout, explicit focus, reset, and canvas resize still frame the req
   expectPose(await page.evaluate(() => window.cameraTest.pose()), portrait, 'portrait resize');
 });
 
-test('layout-driven fits follow the viewed bounds rather than every room footprint', async ({ page }) => {
+test('constant continuous-hall bounds preserve manual zoom and pan across roster surges while explicit focus frames each zone', async ({ page }) => {
   const general = Array.from({ length: 5 }, (_, i) => worker(`general-${i}`));
   const studio = Array.from({ length: 11 }, (_, i) => worker(`studio-${i}`, 'studio'));
+  expect(planCampus([]).bounds).toEqual(planCampus(general.slice(0, 1)).bounds);
+  expect(planCampus(general).bounds).toEqual(planCampus([...general, ...studio]).bounds);
   const result = await page.evaluate(({ general, studio }) => {
-    const { office, controls, pose } = window.cameraTest;
+    const { office, controls, canvas, pose } = window.cameraTest;
     office.setMotion(false); office.update(general.slice(0, 1));
-    controls.pan(10, 12); office.zoom(1); const manual = pose();
-    office.update(general); const unchanged = pose(); // Wider center room, same outer campus bounds.
-    office.focus('general'); office.zoom(1);
-    office.update(general.slice(0, 1)); const room = pose(); // Same campus, smaller viewed room.
-    office.focus('all'); office.zoom(1);
-    office.update([...general, ...studio]); const all = pose(); // New annex extends the viewed campus.
-    return { manual, unchanged, room, all };
+    controls.pan(10, 12); office.zoom(1); const manualAll = pose();
+    office.update(general); const afterGeneral = pose();
+    office.update([...general, ...studio]); const afterSurge = pose();
+    const roomsAfterSurge = canvas.dataset.rooms;
+    office.focus('general'); const focusedGeneral = pose();
+    controls.pan(-8, 6); office.zoom(1); const manualGeneral = pose();
+    office.update(general.slice(0, 1)); const shrunkGeneral = pose();
+    office.focus('all'); const focusedAll = pose();
+    return { manualAll, afterGeneral, afterSurge, roomsAfterSurge, focusedGeneral, manualGeneral, shrunkGeneral, focusedAll };
   }, { general, studio });
-  expect(result.unchanged).toEqual(result.manual);
-  expectPose(result.room, fitted(general.slice(0, 1), 'general'), 'changed focused footprint');
-  expectPose(result.all, fitted([...general, ...studio], 'all'), 'changed overview footprint');
+  expect(result.roomsAfterSurge).toBe('5');
+  expect(result.afterGeneral).toEqual(result.manualAll);
+  expect(result.afterSurge).toEqual(result.manualAll);
+  expectPose(result.focusedGeneral, fitted(general, 'general'), 'explicit zone focus');
+  expect(result.shrunkGeneral).toEqual(result.manualGeneral);
+  expectPose(result.focusedAll, fitted(general.slice(0, 1), 'all'), 'explicit overview focus');
 });

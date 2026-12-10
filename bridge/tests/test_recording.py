@@ -26,7 +26,11 @@ class ReadAudit:
 
     @property
     def probes(self):
-        return [(uri, sql, args) for uri, sql, args in self.queries if "tool_call_count" in sql]
+        return [(uri, sql, args) for uri, sql, args in self.queries if "where s.id collate binary=" in sql]
+
+    @property
+    def schema_probes(self):
+        return [(uri, sql, args) for uri, sql, args in self.queries if sql.endswith(" from main.sessions limit 0")]
 
     def collect(self, home, now, *, recording=False, deny=None, on_probe=None):
         audit, connect = self, sqlite3.connect
@@ -48,7 +52,7 @@ class ReadAudit:
             def execute(self, sql, args=()):
                 sql_key = " ".join(sql.lower().split())
                 audit.queries.append((self.uri, sql_key, tuple(args)))
-                meter = "tool_call_count" in sql_key
+                meter = "where s.id collate binary=" in sql_key
                 if meter and on_probe:
                     on_probe(self.uri, args)
                 cur = super().execute(sql, args)
@@ -193,9 +197,12 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(packet["snapshot"], public)  # Identical timestamps, rows, warnings and health.
         self.assertEqual(public["sourceHealth"], "degraded")
         self.assertEqual(old.probes, [])  # Also catches speculative LIMIT 0 / failed prepares.
+        self.assertEqual(old.schema_probes, [])
         self.assertNotIn(("sessions", "tool_call_count"), old.columns)
         self.assertEqual(new.columns - old.columns, {("sessions", "tool_call_count")})
-        self.assertEqual(new.queries, old.queries + new.probes, "finish the normal evidence and roster reads first")
+        self.assertEqual(new.queries, old.queries + new.schema_probes + new.probes,
+                         "finish the normal evidence and roster reads first")
+        self.assertTrue(all(args == () for _, _, args in new.schema_probes))
         self.assertSetEqual({sql for _, sql, _ in old.queries if " from sessions " in sql}, {
             "select max(last_activity_at) from sessions where profile_name is null or profile_name in ('', ?)",
             "select source from sessions limit 0", "select parent_session_id from sessions limit 0",
@@ -401,3 +408,89 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(list(packet["meters"].values()), [12])
         for private in ("PRIVATE_", "pid=", str(self.home)):
             self.assertNotIn(private, json.dumps(packet))
+
+    def test_facets_collect_safe_integer_token_and_turn_counters_and_verified_modes(self):
+        for col in ("tool_call_count", "reasoning_tokens", "output_tokens",
+                    "input_tokens", "cache_read_tokens", "message_count", "api_call_count"):
+            self.fx.store.execute(self.home, f"ALTER TABLE sessions ADD COLUMN {col} INTEGER")
+        self.fx.store.execute(self.home, """
+            CREATE TABLE compression_locks (
+                session_id TEXT PRIMARY KEY, holder TEXT, acquired_at REAL, expires_at REAL
+            )
+        """)
+        self.fx.heartbeat()
+        self.fx.session("PRIVATE_COMPACT", "desktop")
+        self.fx.lease("PRIVATE_COMPACT")
+        self.fx.store.execute(self.home, "INSERT INTO compression_locks VALUES (?,?,?,?)",
+                              ("PRIVATE_COMPACT", self.fx.holder, self.fx.now, self.fx.now + 120))
+        self.fx.store.execute(
+            self.home,
+            "UPDATE sessions SET tool_call_count=?, reasoning_tokens=?, output_tokens=?, "
+            "input_tokens=?, cache_read_tokens=?, message_count=?, api_call_count=? WHERE id=?",
+            (3, 640, 210, 1500, 900, 5, 4, "PRIVATE_COMPACT"),
+        )
+
+        self.fx.session("PRIVATE_CRON", "cron")
+        self.fx.lease("PRIVATE_CRON")
+        # Overflow cap check: input_tokens + cache_read_tokens caps cleanly at MAX_TOOL_COUNT.
+        self.fx.store.execute(
+            self.home,
+            "UPDATE sessions SET input_tokens=?, cache_read_tokens=?, output_tokens=? WHERE id=?",
+            (bridge.MAX_TOOL_COUNT - 10, 50, 0, "PRIVATE_CRON"),
+        )
+
+        audit = ReadAudit()
+        packet = audit.collect(self.home, self.fx.now, recording=True)
+        self.assertEqual(len(audit.schema_probes), 1, "complete modern schema uses a single combined LIMIT 0 probe")
+        self.assertEqual(packet["snapshot"]["sourceHealth"], "connected")
+        by_mode = {p.get("activityKind"): p["id"] for p in packet["snapshot"]["participants"]}
+        compact_id = by_mode["research"]
+        cron_id = by_mode["ops"]
+        self.assertEqual(packet["meters"], {compact_id: 3})
+        self.assertEqual(packet["facets"][compact_id], {
+            "reasoning": 640,
+            "output": 210,
+            "input": 2400,
+            "messages": 5,
+            "api": 4,
+            "mode": "compact",
+        })
+        self.assertEqual(packet["facets"][cron_id], {
+            "output": 0,
+            "input": bridge.MAX_TOOL_COUNT,
+            "mode": "cron",
+        })
+        self.assertNotIn("PRIVATE_", json.dumps(packet))
+
+    def test_mixed_type_facet_columns_never_pass_private_text_floats_blobs_or_negatives_to_python(self):
+        for col in ("tool_call_count", "reasoning_tokens", "output_tokens",
+                    "input_tokens", "cache_read_tokens", "message_count", "api_call_count"):
+            self.fx.store.execute(self.home, f"ALTER TABLE sessions ADD COLUMN {col}")
+        # Row 1: valid tool_call_count and output_tokens, hostile private strings/floats/negatives in other columns.
+        self.fx.session("PRIVATE_PARTIAL_VALID", "desktop")
+        self.fx.lease("PRIVATE_PARTIAL_VALID")
+        self.fx.store.execute(
+            self.home,
+            "UPDATE sessions SET tool_call_count=?, reasoning_tokens=?, output_tokens=?, "
+            "input_tokens=?, cache_read_tokens=?, message_count=?, api_call_count=? WHERE id=?",
+            (4, "PRIVATE_REASONING_TEXT", 250, b"PRIVATE_INPUT_BLOB", -9, 1.5, bridge.MAX_TOOL_COUNT + 1, "PRIVATE_PARTIAL_VALID"),
+        )
+        # Row 2: every counter column holds invalid private text/blobs/out-of-range values -> zero cursor rows returned.
+        self.fx.session("PRIVATE_ALL_HOSTILE", "desktop")
+        self.fx.lease("PRIVATE_ALL_HOSTILE")
+        self.fx.store.execute(
+            self.home,
+            "UPDATE sessions SET tool_call_count=?, reasoning_tokens=?, output_tokens=?, "
+            "input_tokens=?, cache_read_tokens=?, message_count=?, api_call_count=? WHERE id=?",
+            ("PRIVATE_TOOL", "PRIVATE_REASON", "PRIVATE_OUT", "PRIVATE_IN", -1, 2.5, b"PRIVATE_API", "PRIVATE_ALL_HOSTILE"),
+        )
+
+        audit = ReadAudit()
+        packet = audit.collect(self.home, self.fx.now, recording=True)
+        self.assertEqual(len(audit.meter_cells), 1, "all-invalid row is filtered inside SQLite before cursor fetch")
+        row, = audit.meter_cells
+        self.assertEqual(row, (4, None, 250, None, None, None, None))
+        self.assertTrue(all(cell is None or type(cell) is int for cell in row))
+        self.assertEqual(list(packet["meters"].values()), [4])
+        self.assertEqual(list(packet["facets"].values()), [{"output": 250}])
+        self.assertNotIn("PRIVATE_", json.dumps(packet))

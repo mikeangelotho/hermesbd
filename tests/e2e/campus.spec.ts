@@ -28,29 +28,63 @@ test('all swarms inhabit one campus and focusing a room never removes other agen
   expect(errors).toEqual([]);
 });
 
-test('small rooms center every signal being and live refresh updates real desk and resting poses',async({page})=>{
+test('continuous hall keeps 5 fixed zones across roster growth and live refresh updates active and resting stations',async({page})=>{
   await page.emulateMedia({reducedMotion:'reduce'});
-  let active=false;
+  let phase:'idle'|'active'|'surge'='idle';
   await page.route('**/api/office',async route=>{
     const observedAt=new Date().toISOString();
-    const agents=['studio','development','game','science','general'].map(team=>({id:`${team}-fixture`,name:`${team} fixture`,role:'Test fixture',team,state:team==='development'&&active?'working':'idle',observedAt,activity:'Controlled test observation'}));
-    await route.fulfill({json:{schemaVersion:1,mode:'live',source:'hermes-local',sourceHealth:'connected',observedAt,pollIntervalMs:30000,agents,warnings:[]}});
+    const base=['studio','development','game','science','general'].map(team=>({
+      id:`${team}-fixture`,
+      name:`${team} fixture`,
+      role:'Test fixture',
+      team,
+      state:team==='development'&&phase==='active'?'working':'idle',
+      observedAt,
+      activity:'Controlled test observation',
+    }));
+    const extra=phase==='surge'
+      ? Array.from({length:10},(_,i)=>({id:`studio-surge-${i}`,name:`Studio surge ${i}`,role:'Test fixture',team:'studio',state:'working',observedAt,activity:'Controlled test observation'}))
+      : [];
+    await route.fulfill({json:{schemaVersion:1,mode:'live',source:'hermes-local',sourceHealth:'connected',observedAt,pollIntervalMs:30000,agents:[...base,...extra],warnings:[]}});
   });
   await page.goto('/?team=all');
   const canvas=page.getByTestId('scene-canvas');
   await expect(page.getByTestId('scene-status')).toHaveText('ready',{timeout:30000});
   await expect(canvas).toHaveAttribute('data-agents','5');
-  const poses=async()=>JSON.parse(await canvas.getAttribute('data-assignments')??'[]');
-  await expect.poll(async()=>(await poses()).every((a:any)=>a.x===0&&a.z===3.86)).toBe(true);
-  const expected:Record<string,string>={studio:'lounge',development:'docked',game:'controller',science:'meditative',general:'resting'};
-  for(const row of await poses())expect(row.pose).toBe(expected[row.team]);
+  await expect(canvas).toHaveAttribute('data-rooms','5');
+  type Row={id:string;team:string;state:string;activity:string;seat:string;pose:string|null;x:number;z:number};
+  const poses=async():Promise<Row[]>=>JSON.parse(await canvas.getAttribute('data-assignments')??'[]');
+  await expect.poll(async()=>(await poses()).length).toBe(5);
+  const initial=await poses();
+  const expectedPose:Record<string,string>={studio:'lounge',development:'docked',game:'controller',science:'meditative',general:'resting'};
+  expect(new Set(initial.map(r=>`${r.x},${r.z}`)).size,'each zone places its agent in world-space coordinates').toBe(5);
+  for(const row of initial){
+    expect(['couch','dock','lookout']).toContain(row.seat);
+    expect(row.pose).toBe(expectedPose[row.team]);
+  }
+  const restDev=initial.find(r=>r.team==='development')!;
   await page.getByRole('button',{name:'Open status',exact:true}).click();
-  active=true;
+  phase='active';
   await page.getByRole('button',{name:'Refresh status',exact:true}).click();
-  await expect.poll(async()=>{const dev=(await poses()).find((a:any)=>a.team==='development');return [dev.state,dev.seat,dev.pose,dev.x,dev.z]}).toEqual(['working','desk',null,0,-2.15]);
-  active=false;
+  await expect.poll(async()=>{
+    const dev=(await poses()).find(a=>a.team==='development');
+    return dev?[dev.state,dev.seat,dev.pose,Math.hypot(dev.x-restDev.x,dev.z-restDev.z)>1]:null;
+  }).toEqual(['working','desk',null,true]);
+  await expect(canvas).toHaveAttribute('data-rooms','5');
+
+  phase='idle';
   await page.getByRole('button',{name:'Refresh status',exact:true}).click();
-  await expect.poll(async()=>{const dev=(await poses()).find((a:any)=>a.team==='development');return [dev.state,dev.seat,dev.pose,dev.x,dev.z]}).toEqual(['idle','couch','docked',0,3.86]);
+  await expect.poll(async()=>{
+    const dev=(await poses()).find(a=>a.team==='development');
+    return dev?[dev.state,dev.seat,dev.pose,dev.x,dev.z]:null;
+  }).toEqual(['idle',restDev.seat,restDev.pose,restDev.x,restDev.z]);
+
+  phase='surge';
+  await page.getByRole('button',{name:'Refresh status',exact:true}).click();
+  await expect(canvas).toHaveAttribute('data-agents','15');
+  await expect(canvas).toHaveAttribute('data-rooms','5');
+  const surgedDev=(await poses()).find(a=>a.id==='development-fixture')!;
+  expect([surgedDev.x,surgedDev.z]).toEqual([restDev.x,restDev.z]);
   await page.keyboard.press('Escape');
   await expect(page.getByTitle('Focus Development',{exact:true})).toContainText('0 working');
 });

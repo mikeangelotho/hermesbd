@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { officeDisplay, participantFacts, workingLabel } from '../src/domain/display.ts';
+import { agentActivityFacts, officeDisplay, participantFacts, workingLabel } from '../src/domain/display.ts';
 import type { OfficeAgent, OfficeSnapshot } from '../src/domain/types.ts';
 
 // Structural fixture so collector and viewer changes can be developed independently.
 const at = '2026-11-25T18:30:00.000Z', now = Date.parse(at);
-const profile: OfficeAgent = { id: 'default', name: 'Hermes', role: 'General assistant', team: 'general', state: 'working', activity: 'Current turn observed.', observedAt: at, activeSessions: 3 };
+const profile: OfficeAgent = { id: 'default', name: 'Hermes', role: 'General assistant', team: 'general', state: 'working', activity: 'Current turn observed.', activityKind: 'reasoning', observedAt: at, activeSessions: 3 };
 const other: OfficeAgent = { ...profile, id: 'dev-lead', name: 'Development lead', team: 'development', state: 'idle', activeSessions: undefined };
 function person(id: string, name: string, kind: 'session' | 'subagent', parentId?: string) {
   return { id, name, kind, profileId: profile.id, parentId, role: 'Runtime worker', team: profile.team, state: profile.state, activity: 'Current turn observed.', observedAt: at };
@@ -33,7 +33,7 @@ test('failed, expired, unavailable, or wrong-source observations never show curr
   ] as const) {
     const shown = officeDisplay(input, 'live', clock, failed);
     assert.equal(shown.coverage, 'unknown');
-    assert.ok(shown.agents.every((a: OfficeAgent) => a.state === 'offline' && a.activeSessions === undefined && a.activity === 'Activity unknown.'));
+    assert.ok(shown.agents.every((a: OfficeAgent) => a.state === 'offline' && a.activeSessions === undefined && a.activityKind === undefined && a.activity === 'Activity unknown.'));
     assert.ok(!shown.agents.some((a: OfficeAgent) => a.id === parent.id || a.id === first.id), 'expired workers are not current participants');
     if (input?.mode === 'demo') assert.deepEqual(shown.agents, [], 'never borrow demo identities');
   }
@@ -62,4 +62,21 @@ test('inspector relationships show a known neutral display name, never an opaque
   assert.equal(participantFacts(first.id, [first], [])?.parent, 'Not observed');
   assert.equal(participantFacts(first.id, [first], [])?.profile, 'Not observed');
   assert.equal(participantFacts(profile.id, people, [profile]), null);
+});
+
+test('inspector station and activity facts use fixed coarse labels and hide unverified live offline states', () => {
+  assert.deepEqual(agentActivityFacts(profile, 'live'), {
+    kind: 'reasoning',
+    label: 'Reasoning pass',
+    station: 'Logic prism',
+  });
+  const legacyWorking: OfficeAgent = { ...profile, activityKind: undefined };
+  assert.deepEqual(agentActivityFacts(legacyWorking, 'live'), {
+    kind: 'synthesis',
+    label: 'Drafting output',
+    station: 'Workstation desk',
+  });
+  const offlineLive: OfficeAgent = { ...profile, state: 'offline', activityKind: undefined };
+  assert.equal(agentActivityFacts(offlineLive, 'live'), null, 'offline live agent never invents a station');
+  assert.ok(agentActivityFacts(offlineLive, 'demo') !== null, 'demo mode keeps simulated station labels');
 });

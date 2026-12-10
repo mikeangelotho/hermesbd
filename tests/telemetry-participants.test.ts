@@ -37,10 +37,16 @@ for (const [boundary, project] of [['loopback API', validateSnapshot], ['browser
     for (const changes of [{prompt: 'PRIVATE_TASK'}, {title: 'PRIVATE_LABEL'}, {activeSessions: 3},
       {id: '20261104_102030_PRIVATE'}, {name: 'PRIVATE_NAME'}, {role: 'PRIVATE_ROLE'}, {activity: 'PRIVATE_OUTPUT'},
       {name: 'Subagent FFFFFF'}, {kind: 'fork'}, {state: 'idle'}, {team: 'game'}, {observedAt: 'PRIVATE_TIMESTAMP'},
-      {parentId: null}, {parentId: 42}, {lastActiveAt: 'PRIVATE_LAST_ACTIVE'}]) {
+      {parentId: null}, {parentId: 42}, {lastActiveAt: 'PRIVATE_LAST_ACTIVE'},
+      {activityKind: 'PRIVATE_KIND'}, {activityKind: 'lounge'}, {activityKind: 'recharge'}, {activityKind: 'lookout'},
+      {activityKind: null}, {activityKind: undefined}]) {
       const input = snapshot(); Object.assign(input.participants[0], changes);
       assert.throws(() => project(input), error => error instanceof Error && !error.message.includes('PRIVATE'),
-        `must reject ${Object.keys(changes)[0]}`);
+        `must reject ${Object.keys(changes)[0]}=${String(Object.values(changes)[0])}`);
+    }
+    for (const activeKind of ['synthesis', 'tool', 'reasoning', 'research', 'collab', 'ops'] as const) {
+      const input = snapshot(); Object.assign(input.participants[0], {activityKind: activeKind});
+      assert.equal(project(input).participants![0].activityKind, activeKind);
     }
     for (const stamp of [null, observedAt]) {
       const input = snapshot(); Object.assign(input.participants[0], {lastActiveAt: stamp});

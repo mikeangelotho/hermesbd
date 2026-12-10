@@ -33,3 +33,70 @@ test('partial coverage, verified quiet, missing tape and outage are distinct',as
   const child='p-'+'2'.repeat(32),r='r-'+'3'.repeat(32);(input.frames as any)=[{atMs:edge-24_000,coverage:'partial',actors:[...frame(0).actors,{id:child,kind:'subagent',team:'general',signal:'presence',state:'working',parentId:id}]},{atMs:edge-19_000,coverage:'verified',actors:[{id:r,kind:'profile',team:'studio',signal:'presence',state:'idle'}]},{atMs:edge-10_000,coverage:'unknown',actors:[]}];
   const w=parseTraceWindow(input);assert.equal(traceAt(w,edge-25_000),null);assert.equal(traceAt(w,edge-22_000)?.actors.length,2);assert.equal(traceAt(w,edge-14_000)?.actors[0].state,'idle');assert.equal(traceAt(w,edge-1)?.coverage,'unknown');assert.equal(traceLabel(w.frames[1].actors[0]),'Profile 333333');
 });
+
+test('accepts optional coarse activity alongside legacy frames without activity and rejects invalid or mismatched activity kinds', async () => {
+  const { parseTraceWindow, traceAgents, summarizeFrameActivities } = await contract();
+  const child = 'p-' + '2'.repeat(32);
+  const profIdle = 'r-' + '3'.repeat(32);
+  const profBlocked = 'r-' + '4'.repeat(32);
+  const mixed = {
+    version: 1,
+    startMs: edge - 3_600_000,
+    endMs: edge,
+    cadenceMs: 15_000,
+    firstMs: edge - 30_000,
+    lastMs: edge - 10_000,
+    frames: [
+      // Legacy frame without explicit activity fields continues to validate and resolve deterministically.
+      {
+        atMs: edge - 30_000,
+        coverage: 'verified',
+        actors: [
+          { id, kind: 'session', team: 'development', state: 'working', signal: 'presence' },
+          { id: child, kind: 'subagent', team: 'development', state: 'working', signal: 'presence', parentId: id },
+        ],
+      },
+      // Enriched frame with explicit coarse activity values.
+      {
+        atMs: edge - 10_000,
+        coverage: 'verified',
+        actors: [
+          { id, kind: 'session', team: 'development', state: 'working', signal: 'tool', activity: 'tool' },
+          { id: child, kind: 'subagent', team: 'development', state: 'working', signal: 'presence', activity: 'reasoning', parentId: id },
+          { id: profIdle, kind: 'profile', team: 'studio', state: 'idle', signal: 'presence', activity: 'lounge' },
+          { id: profBlocked, kind: 'profile', team: 'science', state: 'blocked', signal: 'presence', activity: 'ops' },
+        ],
+      },
+    ],
+  };
+
+  const parsed = parseTraceWindow(mixed);
+  const legacyProjected = traceAgents(parsed.frames[0]);
+  assert.deepEqual(legacyProjected.map(a => a.activityKind), ['collab', 'collab']);
+
+  const enrichedProjected = traceAgents(parsed.frames[1]);
+  assert.deepEqual(enrichedProjected.map(a => a.activityKind), ['tool', 'reasoning', 'lounge', 'ops']);
+  assert.deepEqual(
+    summarizeFrameActivities(parsed.frames[1]).map(s => [s.kind, s.count, s.active]),
+    [
+      ['tool', 1, true],
+      ['reasoning', 1, true],
+      ['ops', 1, true],
+      ['lounge', 1, false],
+    ],
+  );
+
+  const invalidCases: Array<[string, (w: typeof mixed) => void]> = [
+    ['private string', w => { (w.frames[1].actors[1] as any).activity = 'PRIVATE_PROMPT'; }],
+    ['null activity', w => { (w.frames[1].actors[1] as any).activity = null; }],
+    ['tool signal without tool activity', w => { (w.frames[1].actors[0] as any).activity = 'reasoning'; }],
+    ['working state with rest activity', w => { (w.frames[1].actors[1] as any).activity = 'recharge'; }],
+    ['idle state with active activity', w => { (w.frames[1].actors[2] as any).activity = 'synthesis'; }],
+    ['blocked state with non-ops activity', w => { (w.frames[1].actors[3] as any).activity = 'lookout'; }],
+  ];
+  for (const [why, mutate] of invalidCases) {
+    const candidate = structuredClone(mixed);
+    mutate(candidate);
+    assert.throws(() => parseTraceWindow(candidate), /recording/i, why);
+  }
+});

@@ -6,8 +6,8 @@ import { OfficeScene, type SceneHandle } from './components/OfficeScene.tsx';
 import { TraceEditor } from './components/TraceEditor.tsx';
 import { createOfficeStatus } from './lib/status.ts';
 import { createTracePlayer } from './lib/trace-player.ts';
-import { TRACE_HOLD_MS, traceAgents, type SceneTape } from './domain/trace.ts';
-import { officeDisplay, participantFacts, qualifiedCount, workingLabel } from './domain/display.ts';
+import { resolveActorActivity, TRACE_HOLD_MS, traceAgents, type SceneTape } from './domain/trace.ts';
+import { agentActivityFacts, officeDisplay, participantFacts, qualifiedCount, workingLabel } from './domain/display.ts';
 import { presentationFor } from './domain/presentation.ts';
 import { STATE_LABELS, TEAM_LABELS, type OfficeAgent, type Team } from './domain/types.ts';
 import { agentColor } from './scene/layout.ts';
@@ -52,9 +52,6 @@ export default function Experience() {
   // A failed recorder need not take down the original live office. A gap in replay is never a live fallback.
   const fallbackToLive = () => player.live() && Boolean(player.error()) && !player.frame();
   const rosterSource = createMemo(() => editing() && !fallbackToLive() ? 'recording' : 'office');
-  const sceneAgents = createMemo(() => rosterSource() === 'recording' ? traceAgents(player.frame()) : agents(), [] as OfficeAgent[], {
-    equals: (prev, next) => prev.length === next.length && prev.every((a, i) => a.id === next[i].id && a.team === next[i].team && a.state === next[i].state),
-  });
   // The status roster owns live identity. An older head cannot add a worker or connect an absent parent.
   const matchedLiveActors = createMemo(() => {
     if (!eligible() || editing() || !player.live() || display().coverage === 'unknown') return [];
@@ -63,7 +60,23 @@ export default function Experience() {
     const observed = new Map(agents().filter(a => a.state !== 'offline').map(a => [a.id, a]));
     const matched = frame.actors.filter(a => { const current = observed.get(a.id); return current?.team === a.team && current.state === a.state; });
     const ids = new Set(matched.map(a => a.id));
-    return matched.map(a => { if (!a.parentId || ids.has(a.parentId)) return a; const { parentId, ...withoutLink } = a; return withoutLink; });
+    return matched.map(a => {
+      const clean = !a.parentId || ids.has(a.parentId) ? a : (() => { const { parentId: _p, ...withoutLink } = a; return withoutLink; })();
+      return a.activity ? { ...clean, activity: a.activity } : clean;
+    });
+  });
+  const liveAgents = createMemo(() => {
+    const base = agents(), matched = matchedLiveActors();
+    if (!matched.length) return base;
+    const byId = new Map(matched.map(a => [a.id, a]));
+    return base.map(agent => {
+      const actor = byId.get(agent.id);
+      return actor ? { ...agent, activityKind: resolveActorActivity(actor, matched) } : agent;
+    });
+  });
+  const sceneAgents = createMemo(() => rosterSource() === 'recording' ? traceAgents(player.frame()) : liveAgents(), [] as OfficeAgent[], {
+    equals: (prev, next) => prev.length === next.length && prev.every((a, i) =>
+      a.id === next[i].id && a.team === next[i].team && a.state === next[i].state && a.activityKind === next[i].activityKind),
   });
   const sceneTape = (): SceneTape | undefined => {
     if (!eligible()) return;
@@ -77,9 +90,9 @@ export default function Experience() {
   const campusActivity = createMemo(() => activity(agents().filter(a => a.state === 'working').length));
   const rosterCount = (count: number) => display().coverage === 'unknown' ? 'Activity unknown' : `${count} ${count === 1 ? 'agent' : 'agents'}${display().coverage === 'partial' ? ' shown' : ''}`;
   const rosterBadge = (count: number) => display().coverage === 'unknown' ? undefined : count;
-  const roomAgents = createMemo(() => agents().filter(a => team() === 'all' || a.team === team()));
+  const roomAgents = createMemo(() => liveAgents().filter(a => team() === 'all' || a.team === team()));
   const filtered = createMemo(() => roomAgents().filter(a => (!onlyWorking() || a.state === 'working') && `${a.name} ${a.role}`.toLowerCase().includes(search().trim().toLowerCase())));
-  const chosen = createMemo(() => agents().find(a => a.id === selected()));
+  const chosen = createMemo(() => liveAgents().find(a => a.id === selected()));
   const person = createMemo(() => participantFacts(selected(), display().participants, display().profiles));
   const stateLabel = (agent: OfficeAgent) => mode() === 'live' && agent.state === 'offline' ? 'Activity unknown' : STATE_LABELS[agent.state];
   const contextTitle = () => team() === 'all' ? 'All swarms' : TEAM_LABELS[team() as Team];
@@ -103,6 +116,7 @@ export default function Experience() {
   }
   function closeEditor() {
     if (!editing()) return;
+    setSelected(null);
     const url = new URL(location.href);
     url.searchParams.delete('view', 'editor');
     history.replaceState(history.state, '', url);
@@ -144,7 +158,12 @@ export default function Experience() {
     });
   }
   function onClose() { setPanel(null); setSelected(null); const target = returnFocus; queueMicrotask(() => { if (target?.isConnected) target.focus(); }); }
-  function chooseAgent(id: string | null) { if (!embedded && !editing()) { setSelected(id); if (id) openPanel('agent'); } }
+  function chooseAgent(id: string | null) {
+    if (embedded) return;
+    if (editing()) { setSelected(prev => id && prev === id ? null : id); return; }
+    setSelected(id);
+    if (id) openPanel('agent');
+  }
   async function toggleFullscreen() {
     try {
       if (document.fullscreenElement) await document.exitFullscreen();
@@ -222,7 +241,7 @@ export default function Experience() {
       </div>
       </Show>
       </Show>
-      <Show when={editing()}><TraceEditor player={player} liveCoverage={display().coverage} savedStatusMs={savedStatusMs()} onClose={closeEditor}/></Show>
+      <Show when={editing()}><TraceEditor player={player} liveCoverage={display().coverage} savedStatusMs={savedStatusMs()} selected={selected()} onSelect={id => setSelected(prev => prev === id ? null : id)} onClose={closeEditor}/></Show>
       <dialog ref={dialog} id="office-panel" class="world-panel" data-panel={panel() ?? 'team'} aria-labelledby="panel-title" onClose={onClose} onClick={e => { if(e.target === dialog) dialog.close(); }}><div class="panel-content">
         <div class="panel-rail">
           <div class="panel-navigation" role="toolbar" aria-label="Panel navigation" onKeyDown={moveToolbarFocus}>
@@ -249,6 +268,10 @@ export default function Experience() {
         <Show when={panel() === 'agent'}><section class="agent-inspector" data-testid="agent-inspector">
           <Show when={chosen()} fallback={<p role="status">No longer observed in the current roster.</p>}>{agent => <>
             <div class="inspector-person"><Avatar agent={agent()} large/><div><h3>{agent().name}</h3><span class="agent-state"><Dot state={agent().state}/>{stateLabel(agent())}</span></div></div>
+            <Show when={agentActivityFacts(agent(), mode())}>{info => <div class="inspector-facts" data-testid="inspector-activity">
+              <div><span>Station</span><strong>{info().station}</strong></div>
+              <div><span>Activity</span><strong>{info().label}</strong></div>
+            </div>}</Show>
             <Show when={person()}>{facts => <dl class="status-facts">
               <div><dt>Participant</dt><dd>{facts().kind}</dd></div><div><dt>Profile</dt><dd>{facts().profile}</dd></div>
               <Show when={facts().parent}><div><dt>Parent</dt><dd>{facts().parent}</dd></div></Show>
@@ -291,9 +314,9 @@ export default function Experience() {
         <Show when={panel() === 'help'}>
           <p class="compact-copy">Hover or focus an icon for its label. Tap once to use it.</p>
           <div class="icon-legend"><For each={PANEL_CONTROLS}>{item => <span><Icon name={item.icon} size={17}/>{item.title}</span>}</For></div>
-          <p>Every swarm shares this space. Room buttons focus the camera, never hide the other bots. Select a signal-being for its actual status.</p>
-          <p>Off duty: the Atelier lounges, Systems bay recharges, Play lab unwinds, the Observatory levitates, and the Quiet core rests. These are stylized poses, not inferred tasks.</p>
-          <p>Live status refreshes every 30 seconds. Uncertain activity stays offline. Embedded mode has no UI or private telemetry.</p>
+          <p>Every swarm inhabits one continuous cyber-office. Zone controls focus the camera without hiding other teams; select any signal-being for its verified status and station.</p>
+          <p>Active workers route to specialized stations — workstation desks, terminal racks, the logic prism, memory stacks, the briefing holotable, and the operations wall — while off-duty agents gather at lounge alcoves, recharge docks, and observation rails.</p>
+          <p>Stations and braindance cues illustrate coarse, non-sensitive telemetry only — never chat transcripts, prompts, or task content. Live status refreshes every 30 seconds, uncertain activity stays offline, and embedded mode has no UI or private requests.</p>
           <p class="gesture-hint"><Icon name="keyboard" size={16}/><span>Arrows · + / − · Home on the canvas<br/>Arrow keys between toolbar controls · Esc to close</span></p>
           <div class="panel-actions"><IconControl icon="back" label="Back to the room" autoFocus tipAlign="start" onClick={() => dialog.close()}/><span class="readonly-caption"><Icon name="lock" size={13}/>Read-only</span></div>
         </Show>

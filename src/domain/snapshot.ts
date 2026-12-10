@@ -1,4 +1,4 @@
-import type { AgentState, OfficeAgent, OfficeParticipant, OfficeSnapshot, Team } from './types.ts';
+import { isActiveActivity, isActivityKind, type ActivityKind, type AgentState, type OfficeAgent, type OfficeParticipant, type OfficeSnapshot, type Team } from './types.ts';
 const states = new Set(['working', 'idle', 'waiting', 'blocked', 'paused', 'offline']);
 const teams = new Set(['general', 'studio', 'development', 'game', 'science']);
 const record = (value: unknown): Record<string, unknown> => { if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid status payload'); return value as Record<string, unknown>; };
@@ -8,7 +8,7 @@ const date = (value: unknown): string => { const result = text(value, 48); if (!
 const rosterLimit = 128;
 const participantKey = (value: unknown): value is string => typeof value === 'string' && /^p-[a-f0-9]{32}$/.test(value);
 const requiredParticipantFields = ['id', 'kind', 'profileId', 'name', 'role', 'team', 'state', 'activity', 'observedAt'];
-const participantFields = new Set([...requiredParticipantFields, 'parentId', 'lastActiveAt']);
+const participantFields = new Set([...requiredParticipantFields, 'parentId', 'lastActiveAt', 'activityKind']);
 const isoStamp = (value: unknown): value is string => typeof value === 'string'
   && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(value) && Number.isFinite(Date.parse(value));
 
@@ -24,8 +24,8 @@ export function participantDetails(root: Record<string, unknown>, agents: Office
     const row = record(raw);
     if (!requiredParticipantFields.every(k => Object.hasOwn(row, k)) || Object.keys(row).some(k => !participantFields.has(k))) throw new Error('Invalid participant fields');
     const {id, kind, profileId} = row;
-    const hasParent = Object.hasOwn(row, 'parentId'), hasLastActive = Object.hasOwn(row, 'lastActiveAt');
-    const parentId = hasParent ? row.parentId : undefined, lastActiveAt = hasLastActive ? row.lastActiveAt : undefined;
+    const hasParent = Object.hasOwn(row, 'parentId'), hasLastActive = Object.hasOwn(row, 'lastActiveAt'), hasActivityKind = Object.hasOwn(row, 'activityKind');
+    const parentId = hasParent ? row.parentId : undefined, lastActiveAt = hasLastActive ? row.lastActiveAt : undefined, activityKind = hasActivityKind ? row.activityKind : undefined;
     const profile = typeof profileId === 'string' ? profiles.get(profileId) : undefined;
     if (!profile || profile.state !== 'working' || profile.observedAt !== observedAt || !isoStamp(observedAt)
         || (kind !== 'session' && kind !== 'subagent') || !participantKey(id) || profiles.has(id) || byId.has(id)
@@ -35,14 +35,16 @@ export function participantDetails(root: Record<string, unknown>, agents: Office
     const role = kind === 'session' ? 'Active session' : 'Delegated subagent';
     const activity = 'Verified in-flight work.';
     if (row.name !== name || row.role !== role || row.activity !== activity || row.state !== 'working'
-        || row.team !== profile.team || row.observedAt !== observedAt ||
-        (hasLastActive && lastActiveAt !== null && !isoStamp(lastActiveAt))) throw new Error('Invalid participant fields');
+        || row.team !== profile.team || row.observedAt !== observedAt
+        || (hasLastActive && lastActiveAt !== null && !isoStamp(lastActiveAt))
+        || (hasActivityKind && (!isActivityKind(activityKind) || !isActiveActivity(activityKind)))) throw new Error('Invalid participant fields');
     const count = (counts.get(profile.id) ?? 0) + 1;
     if (profile.activeSessions !== undefined && count > profile.activeSessions) throw new Error('Invalid participant count');
     counts.set(profile.id, count);
     byId.set(id, {id, kind, profileId: profile.id, name, role, activity, state: 'working', team: profile.team, observedAt,
       ...(typeof parentId === 'string' ? {parentId} : {}),
-      ...(typeof lastActiveAt === 'string' || lastActiveAt === null ? {lastActiveAt} : {})});
+      ...(typeof lastActiveAt === 'string' || lastActiveAt === null ? {lastActiveAt} : {}),
+      ...(isActivityKind(activityKind) ? {activityKind} : {})});
   }
   if (agents.length - counts.size + byId.size > rosterLimit) throw new Error('Invalid replacement roster size');
   for (const [id, count] of counts) {
@@ -75,7 +77,9 @@ export function parseSnapshot(input: unknown): OfficeSnapshot {
     if (!/^[a-z0-9][a-z0-9_-]*$/i.test(id) || ids.has(id) || !states.has(String(a.state)) || !teams.has(String(a.team))) throw new Error('Invalid agent identity or state');
     ids.add(id);
     if (a.activeSessions !== undefined && (typeof a.activeSessions !== 'number' || !Number.isSafeInteger(a.activeSessions) || a.activeSessions < 0 || a.activeSessions > 10000)) throw new Error('Invalid session count');
-    return { id, name: text(a.name), role: text(a.role, 240), team: a.team as Team, state: a.state as AgentState, observedAt: date(a.observedAt), activity: text(a.activity, 300), ...(a.activeSessions !== undefined ? { activeSessions: a.activeSessions as number } : {}), ...(a.lastActiveAt ? { lastActiveAt: date(a.lastActiveAt) } : {}) };
+    const hasActivityKind = Object.hasOwn(a, 'activityKind');
+    if (hasActivityKind && !isActivityKind(a.activityKind)) throw new Error('Invalid activity kind');
+    return { id, name: text(a.name), role: text(a.role, 240), team: a.team as Team, state: a.state as AgentState, observedAt: date(a.observedAt), activity: text(a.activity, 300), ...(hasActivityKind ? { activityKind: a.activityKind as ActivityKind } : {}), ...(a.activeSessions !== undefined ? { activeSessions: a.activeSessions as number } : {}), ...(a.lastActiveAt ? { lastActiveAt: date(a.lastActiveAt) } : {}) };
   });
   const interval = Number(value.pollIntervalMs);
   if (!Number.isFinite(interval) || interval < 1000 || interval > 900000) throw new Error('Invalid refresh interval');

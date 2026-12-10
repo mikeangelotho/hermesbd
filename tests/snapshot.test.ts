@@ -8,7 +8,17 @@ test('the status boundary validates the schema and projects only allowlisted fie
   assert.equal(result.agents.length, 1);
   assert.equal(result.secret, undefined);
   assert.equal(result.agents[0].privateTranscript, undefined);
-  for (const mutate of [(x: any) => x.agents[0].state = 'pretend-working', (x: any) => x.agents.push(x.agents[0]), (x: any) => x.schemaVersion = 2, (x: any) => x.observedAt = 'never']) {
+  for (const mutate of [
+    (x: any) => x.agents[0].state = 'pretend-working',
+    (x: any) => x.agents[0].activityKind = 'PRIVATE_ACTIVITY_KIND',
+    (x: any) => x.agents[0].activityKind = null,
+    (x: any) => x.agents.push(x.agents[0]),
+    (x: any) => x.schemaVersion = 2,
+    (x: any) => x.observedAt = 'never',
+  ]) {
     const payload = valid(); mutate(payload); assert.throws(() => feature.parseSnapshot(payload));
   }
+  const withKind = valid();
+  Object.assign(withKind.agents[0], { activityKind: 'research' });
+  assert.equal(feature.parseSnapshot(withKind).agents[0].activityKind, 'research');
 });

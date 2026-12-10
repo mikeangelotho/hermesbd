@@ -29,6 +29,7 @@ SAFE_COLUMNS = {
     "sessions": {"id", "source", "profile_name", "parent_session_id", "ended_at", "end_reason", "last_activity_at", "runtime_generation"},
     "gateway_heartbeats": {"pid", "started_at", "last_heartbeat", "profile", "host"},
     "session_turn_leases": {"conversation_id", "holder", "acquired_at", "expires_at"},
+    "compression_locks": {"session_id", "holder", "acquired_at", "expires_at"},
     "worker_executions": {"session_id", "kind", "owner_epoch", "generation", "status"},
     "runtime_epoch": {"singleton", "epoch"},
     "session_admissions": {"target_session_id", "status", "owner_epoch", "generation"},
@@ -229,7 +230,9 @@ def fresh(value, now: float) -> bool:
 
 def lease_owner_verified(holder: str, acquired, now: float) -> bool:
     """Verify the local live PID predates lease acquisition; never inspect argv."""
-    match = re.search(r"(?:^|:)pid=(\d+)(?::|$)", holder or "")
+    if not isinstance(holder, str):
+        return False
+    match = re.search(r"(?:^|:)pid=(\d+)(?::|$)", holder)
     if not match or timestamp(acquired, now) is None:
         return False
     if sys.platform == "linux":
@@ -277,65 +280,167 @@ def live_gateways(connection, now: float, scope: str | None = None) -> set[str]:
     return result
 
 
-ParticipantMeta = tuple[str, str | None]
+ParticipantMeta = tuple[str, str | None, str | None]
 ParticipantObserver = Callable[[ExitStack, sqlite3.Connection, dict[str, ParticipantMeta], bool], None]
+FACET_COLUMNS = (
+    "reasoning_tokens",
+    "output_tokens",
+    "input_tokens",
+    "cache_read_tokens",
+    "message_count",
+    "api_call_count",
+)
+METER_COLUMNS = {"id", "profile_name", "ended_at", "tool_call_count", *FACET_COLUMNS}
+COUNTER_SELECT_SQL = {
+    col: f"CASE WHEN typeof(s.{col})='integer' AND s.{col} BETWEEN 0 AND ?3 THEN s.{col} ELSE NULL END"
+    for col in ("tool_call_count", *FACET_COLUMNS)
+}
+COUNTER_VALID_SQL = {
+    col: f"(typeof(s.{col})='integer' AND s.{col} BETWEEN 0 AND ?3)"
+    for col in ("tool_call_count", *FACET_COLUMNS)
+}
+FACET_PROBES = tuple((col, f"SELECT {col} FROM main.sessions LIMIT 0") for col in FACET_COLUMNS)
+ALL_FACETS_PROBE = f"SELECT {', '.join(FACET_COLUMNS)} FROM main.sessions LIMIT 0"
 
 
 def authorize_meter(action, table, column, database, via):
     # A separate, narrower policy for the final parameterized counter lookup only.
     if via is None and (action == sqlite3.SQLITE_SELECT
             or (action == sqlite3.SQLITE_READ and database == "main" and table == "sessions"
-                and column in {"id", "profile_name", "ended_at", "tool_call_count"})
+                and column in METER_COLUMNS)
             or (action == sqlite3.SQLITE_FUNCTION and column == "typeof")):
         return sqlite3.SQLITE_OK
     return sqlite3.SQLITE_DENY
 
 
-def _read_counter(db: sqlite3.Connection, profile_id: str, sid: str) -> int | None:
+def _facet_columns(db: sqlite3.Connection, deadline: float) -> tuple[str, ...]:
+    if time.monotonic() >= deadline:
+        return ()
+    try:
+        db.execute(ALL_FACETS_PROBE)
+        return FACET_COLUMNS
+    except sqlite3.Error as error:
+        if time.monotonic() >= deadline:
+            return ()
+        if (getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_AUTH
+                and not str(error).startswith("no such column:")):
+            return ()
+    present = []
+    for col, probe in FACET_PROBES:
+        if time.monotonic() >= deadline:
+            return ()
+        try:
+            db.execute(probe)
+            present.append(col)
+        except sqlite3.Error as error:
+            if (getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH
+                    or str(error) == f"no such column: {col}"):
+                continue
+            return ()
+    return tuple(present)
+
+
+def _read_meters(db: sqlite3.Connection, profile_id: str, sid: str, cols: tuple[str, ...]) -> dict[str, int]:
     # No text/blob cell reaches Python, no numeric coercion and no history-derived substitute.
+    if cols == ("tool_call_count",):
+        with closing(db.execute(
+            "SELECT s.tool_call_count FROM main.sessions AS s WHERE s.id COLLATE BINARY=? "
+            "AND s.ended_at IS NULL AND (s.profile_name IS NULL OR s.profile_name COLLATE BINARY IN ('', ?)) "
+            "AND typeof(s.tool_call_count)='integer' AND s.tool_call_count BETWEEN 0 AND ? LIMIT 2",
+            (sid, profile_id, MAX_TOOL_COUNT),
+        )) as cursor:
+            row = cursor.fetchone()
+            if row is None or cursor.fetchone() is not None:
+                return {}
+            value = row[0]
+            return {"tool_call_count": value} if type(value) is int and 0 <= value <= MAX_TOOL_COUNT else {}
+    select_sql = ", ".join(COUNTER_SELECT_SQL[col] for col in cols)
+    valid_sql = " OR ".join(COUNTER_VALID_SQL[col] for col in cols)
     with closing(db.execute(
-        "SELECT s.tool_call_count FROM main.sessions AS s WHERE s.id COLLATE BINARY=? "
-        "AND s.ended_at IS NULL AND (s.profile_name IS NULL OR s.profile_name COLLATE BINARY IN ('', ?)) "
-        "AND typeof(s.tool_call_count)='integer' AND s.tool_call_count BETWEEN 0 AND ? LIMIT 2",
+        f"SELECT {select_sql} FROM main.sessions AS s WHERE s.id COLLATE BINARY=?1 "
+        "AND s.ended_at IS NULL AND (s.profile_name IS NULL OR s.profile_name COLLATE BINARY IN ('', ?2)) "
+        f"AND ({valid_sql}) LIMIT 2",
         (sid, profile_id, MAX_TOOL_COUNT),
     )) as cursor:
         row = cursor.fetchone()
-        return row[0] if row is not None and cursor.fetchone() is None else None
+        if row is None or cursor.fetchone() is not None:
+            return {}
+        return {
+            col: val for col, val in zip(cols, row)
+            if type(val) is int and 0 <= val <= MAX_TOOL_COUNT
+        }
+
+
+def _build_facet(counts: dict[str, int], mode: str | None) -> dict[str, int | str]:
+    entry: dict[str, int | str] = {}
+    if "reasoning_tokens" in counts:
+        entry["reasoning"] = counts["reasoning_tokens"]
+    if "output_tokens" in counts:
+        entry["output"] = counts["output_tokens"]
+    if "input_tokens" in counts or "cache_read_tokens" in counts:
+        entry["input"] = min(MAX_TOOL_COUNT, counts.get("input_tokens", 0) + counts.get("cache_read_tokens", 0))
+    if "message_count" in counts:
+        entry["messages"] = counts["message_count"]
+    if "api_call_count" in counts:
+        entry["api"] = counts["api_call_count"]
+    if mode in ("compact", "cron", "kanban"):
+        entry["mode"] = mode
+    return entry
 
 
 class RecordingReads(ExitStack):
     """Hold only admitted groups' read transactions until their normal roster is complete."""
     def __init__(self):
         super().__init__()
-        self.groups: list[tuple[sqlite3.Connection, str, dict[str, str]]] = []
+        self.groups: list[tuple[sqlite3.Connection, str, dict[str, str], dict[str, str]]] = []
 
-    def retain(self, store: ExitStack, db: sqlite3.Connection, profile_id: str, aliases: dict[str, str]):
+    def retain(self, store: ExitStack, db: sqlite3.Connection, profile_id: str,
+               aliases: dict[str, str], modes: dict[str, str] | None = None):
         self.enter_context(store.pop_all())  # Same snapshot as the lease/worker proof; never reopen by path.
-        self.groups.append((db, profile_id, aliases))
+        self.groups.append((db, profile_id, aliases, modes or {}))
 
-    def sample(self) -> dict[str, int]:
-        meters = {}
+    def sample(self) -> tuple[dict[str, int], dict[str, dict[str, int | str]]]:
+        meters: dict[str, int] = {}
+        facets: dict[str, dict[str, int | str]] = {}
         deadline = time.monotonic() + 0.25  # Optional reads never consume the roster's own budget.
-        for db, profile_id, aliases in self.groups:
+        for db, profile_id, aliases, modes in self.groups:
             # No more roster SQL runs on these handles. The stack closes them on every exit.
             try:
                 db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
                 db.set_authorizer(authorize_meter)
             except sqlite3.Error:
                 continue
+            facet_cols = _facet_columns(db, deadline)
+            cols: tuple[str, ...] = ("tool_call_count", *facet_cols)
             for sid, alias in aliases.items():
                 if time.monotonic() >= deadline:
-                    return meters
+                    return meters, facets
                 try:
-                    value = _read_counter(db, profile_id, sid)
+                    counts = _read_meters(db, profile_id, sid, cols) if cols else {}
                 except sqlite3.Error as error:
-                    if (str(error) == "no such column: s.tool_call_count"
-                            or getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH):
-                        break  # The column is absent or denied for this entire store.
-                    continue  # An unreadable cell is not a reason to suppress a different worker's meter.
-                if value is not None:
-                    meters[alias] = value
-        return meters
+                    if time.monotonic() >= deadline:
+                        return meters, facets
+                    if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH:
+                        break  # Denied for this entire store.
+                    if str(error) == "no such column: s.tool_call_count":
+                        if not facet_cols:
+                            for rem_alias, rem_mode in modes.items():
+                                if rem_mode in ("compact", "cron", "kanban") and rem_alias not in facets:
+                                    facets[rem_alias] = {"mode": rem_mode}
+                            break  # No counters exist on this legacy store.
+                        cols = facet_cols
+                        try:
+                            counts = _read_meters(db, profile_id, sid, cols)
+                        except sqlite3.Error:
+                            continue
+                    else:
+                        continue  # An unreadable cell is not a reason to suppress a different worker's meter.
+                if "tool_call_count" in counts:
+                    meters[alias] = counts["tool_call_count"]
+                entry = _build_facet(counts, modes.get(alias))
+                if entry:
+                    facets[alias] = entry
+        return meters, facets
 
 
 def participant_columns(connection) -> tuple[str, str]:
@@ -353,30 +458,32 @@ def participant_columns(connection) -> tuple[str, str]:
     return fields[0], fields[1]
 
 
-def participant_metadata(row) -> ParticipantMeta | None:
+def participant_metadata(row, worker_kind: str | None = None) -> ParticipantMeta | None:
     if (not isinstance(row["id"], str) or not 0 < len(row["id"]) <= 1024
             or not isinstance(row["source"], str) or not row["source"].strip()):
         return None
+    source = row["source"]
+    mode = worker_kind if worker_kind in ("cron", "kanban") else (source if source in ("cron", "kanban") else None)
     # A native parent pointer alone can also mean compression or fork, not delegation.
-    if row["source"] == "subagent":
-        return "subagent", row["parent_session_id"]
-    return "session", None
+    if source == "subagent":
+        return "subagent", row["parent_session_id"], mode
+    return "session", None, mode
 
 
 def project_participants(profile: Path, profile_id: str, team: str, observed_at: str,
-                         observed: dict[str, ParticipantMeta]) -> tuple[list[dict], bool, dict[str, str]]:
+                         observed: dict[str, ParticipantMeta]) -> tuple[list[dict], bool, dict[str, str], dict[str, str]]:
     # Stable across one-shot collector processes, scoped to this installation/profile.
     # No raw ID, holder token, profile path or per-user key file crosses the bridge.
     try:
         directory = profile.stat(follow_symlinks=False)
     except OSError:
-        return [], True, {}  # The profile disappeared after its read; the aggregate remains usable.
+        return [], True, {}, {}  # The profile disappeared after its read; the aggregate remains usable.
     namespace = os.fsencode(os.path.normcase(os.path.abspath(profile))) + f"\0{directory.st_dev}:{directory.st_ino}".encode("ascii")
     scope = hashlib.blake2s(namespace).digest()
     keys = {sid: "p-" + hashlib.blake2s(sid.encode(), key=scope, digest_size=16).hexdigest() for sid in observed}
     # Only direct links between observed participants in this store. If native lineage is corrupt,
     # strip the cyclic edges, not their verified workers (or unrelated profiles in the snapshot).
-    parents = {sid: parent for sid, (_, parent) in observed.items() if parent is not None and parent in keys}
+    parents = {sid: parent for sid, (_, parent, _) in observed.items() if parent is not None and parent in keys}
     checked, cyclic = set(), set()
     for sid in parents:
         cursor, path = sid, {}
@@ -387,15 +494,25 @@ def project_participants(profile: Path, profile_id: str, team: str, observed_at:
             path[cursor] = len(path)
             cursor = parents[cursor]
         checked.update(path)
+    valid_parents = {sid: parent for sid, parent in parents.items() if sid not in cyclic}
+    linked = set(valid_parents) | set(valid_parents.values())
+    modes = {keys[sid]: mode for sid, (_, _, mode) in observed.items() if mode in ("compact", "cron", "kanban")}
     rows = []
-    for sid, (kind, _) in observed.items():
+    for sid, (kind, _, mode) in observed.items():
         key = keys[sid]
+        activity_kind = (
+            "research" if mode == "compact"
+            else "collab" if sid in linked
+            else "ops" if mode in ("cron", "kanban")
+            else None
+        )
         rows.append({"id": key, "profileId": profile_id, "kind": kind, "team": team,
                      "name": f"{kind.capitalize()} {key[2:8].upper()}",
                      "role": "Delegated subagent" if kind == "subagent" else "Active session",
                      "state": "working", "observedAt": observed_at, "activity": "Verified in-flight work.",
-                     **({"parentId": keys[parents[sid]]} if sid in parents and sid not in cyclic else {})})
-    return sorted(rows, key=lambda row: row["id"]), bool(cyclic), keys
+                     **({"activityKind": activity_kind} if activity_kind is not None else {}),
+                     **({"parentId": keys[valid_parents[sid]]} if sid in valid_parents else {})})
+    return sorted(rows, key=lambda row: row["id"]), bool(cyclic), keys, modes
 
 
 def read_profile(profile: Path, now: float, deadline: float, gateways: set[str],
@@ -444,7 +561,7 @@ def read_profile(profile: Path, now: float, deadline: float, gateways: set[str],
                     stale_lease = True
             workers = connection.execute(
                 f"SELECT s.id,{source_field} AS source,{parent_field} AS parent_session_id,s.last_activity_at,s.runtime_generation,"
-                "w.status,w.owner_epoch,w.generation,e.epoch, "
+                "w.kind,w.status,w.owner_epoch,w.generation,e.epoch, "
                 "(p.end_reason IS NOT 'compression') AS distinct_parent "
                 "FROM worker_executions w JOIN sessions s ON s.id=w.session_id "
                 f"LEFT JOIN sessions p ON p.id={parent_field} "
@@ -472,11 +589,45 @@ def read_profile(profile: Path, now: float, deadline: float, gateways: set[str],
                             # outside this observer's allowlist. Omit the total, not a guess.
                             count_complete = False
                         else:
-                            active_sessions[worker["id"]] = participant_metadata(worker)
+                            active_sessions[worker["id"]] = participant_metadata(worker, worker["kind"])
+                    else:
+                        prev = active_sessions[worker["id"]]
+                        if prev is not None and prev[2] is None:
+                            wmode = worker["kind"] if worker["kind"] in ("cron", "kanban") else (
+                                worker["source"] if worker["source"] in ("cron", "kanban") else None
+                            )
+                            if wmode is not None:
+                                active_sessions[worker["id"]] = (prev[0], prev[1], wmode)
                 else:
                     unverified.add(worker["id"])
             if len(active_sessions) > MAX_RUNTIME_ROWS:
                 raise ValueError("Runtime observation limit")
+            if any(meta is not None for meta in active_sessions.values()):
+                try:
+                    locks = connection.execute(
+                        "SELECT session_id, holder, acquired_at, expires_at FROM compression_locks "
+                        "WHERE expires_at > ? LIMIT 10001",
+                        (now,),
+                    ).fetchall()
+                except sqlite3.OperationalError as error:
+                    if str(error) != "no such table: compression_locks" and not str(error).startswith("no such column:"):
+                        raise
+                    locks = ()
+                if len(locks) > MAX_RUNTIME_ROWS:
+                    raise ValueError("Runtime observation limit")
+                for lock in locks:
+                    if time.monotonic() >= deadline:
+                        raise OSError("Runtime observation deadline")
+                    sid = lock["session_id"]
+                    prev = active_sessions.get(sid) if isinstance(sid, str) else None
+                    if prev is None:
+                        continue
+                    try:
+                        expires = float(lock["expires_at"])
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if math.isfinite(expires) and expires > now and lease_owner_verified(lock["holder"], lock["acquired_at"], now):
+                        active_sessions[sid] = (prev[0], prev[1], "compact")
             # At most len(active_sessions) DISTINCT targets can already be covered.
             with closing(connection.execute(
                 "SELECT DISTINCT s.id FROM session_admissions a JOIN sessions s ON s.id=a.target_session_id "
@@ -589,12 +740,12 @@ def _collect_snapshot(home: Path | None, reads: RecordingReads | None = None) ->
             if len(typed) > spare_slots + 1:
                 partial_details = True
             elif typed:
-                rows, invalid_links, aliases = project_participants(profile, profile_id, team, observed_at, typed)
+                rows, invalid_links, aliases, modes = project_participants(profile, profile_id, team, observed_at, typed)
                 participants.extend(rows)
                 partial_details |= invalid_links
                 spare_slots -= max(0, len(rows) - 1)
                 if reads is not None and aliases:
-                    reads.retain(store, connection, profile_id, aliases)
+                    reads.retain(store, connection, profile_id, aliases, modes)
 
         state, last_active, supported, active_sessions = read_profile(
             profile, now, deadline, gateways, profile_id, stale_gateways, observe=project_visible)
@@ -651,7 +802,8 @@ def collect(home: Path | None = None, *, recording: bool = False) -> dict:
         return _collect_snapshot(home)
     with RecordingReads() as reads:
         snapshot = _collect_snapshot(home, reads)
-        return {"snapshot": snapshot, "meters": reads.sample()}
+        meters, facets = reads.sample()
+        return {"snapshot": snapshot, "meters": meters, **({"facets": facets} if facets else {})}
 
 
 if __name__ == "__main__":

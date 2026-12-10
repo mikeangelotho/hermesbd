@@ -358,12 +358,22 @@ class CollectorTests(unittest.TestCase):
     def test_sql_reader_denies_private_columns_and_writes(self):
         from bridge.collect import open_readonly
         self.create_store(self.home)
+        self.execute(self.home, """
+            CREATE TABLE compression_locks (
+                session_id TEXT PRIMARY KEY, holder TEXT, acquired_at REAL, expires_at REAL, summary TEXT
+            )
+        """)
+        self.execute(self.home, "ALTER TABLE sessions ADD COLUMN reasoning_tokens INTEGER")
+        self.execute(self.home, "ALTER TABLE sessions ADD COLUMN output_tokens INTEGER")
         with closing(open_readonly(self.home / "state.db", time.monotonic() + 2)) as connection:
             self.assertEqual(connection.execute("PRAGMA query_only").fetchone()[0], 1)
             connection.execute("SELECT id, source, last_activity_at FROM sessions").fetchall()
+            connection.execute("SELECT session_id, holder, acquired_at, expires_at FROM compression_locks").fetchall()
             for sql in [
                 "SELECT content FROM messages", "SELECT title FROM sessions",
                 "SELECT system_prompt FROM sessions", "SELECT last_activity_description FROM sessions",
+                "SELECT reasoning_tokens FROM sessions", "SELECT output_tokens FROM sessions",
+                "SELECT summary FROM compression_locks", "SELECT * FROM compression_locks",
                 "SELECT payload_json FROM session_admissions", "SELECT * FROM sessions",
                 "UPDATE sessions SET last_activity_at=0", "PRAGMA query_only=OFF",
                 "ATTACH DATABASE ':memory:' AS extra",

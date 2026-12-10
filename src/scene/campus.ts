@@ -1,31 +1,234 @@
-import type { OfficeAgent, Team } from '../domain/types.ts';
+import {
+  isActiveActivity,
+  type ActivityKind,
+  type OfficeAgent,
+  type Team,
+} from '../domain/types.ts';
+import {
+  CAMPUS_STATIONS,
+  OVERFLOW_STATIONS,
+  PERMANENT_ZONES,
+  ZONE_STATION_SPECS,
+  resolveAgentActivity,
+  zoneFootprint,
+  type CampusStation,
+  type Seat,
+} from './layout.ts';
 
 export type CampusView = Team | 'all';
-export interface WorldBounds { minX: number; maxX: number; minZ: number; maxZ: number; }
-export interface CampusRoom { id: string; team: Team; x: number; z: number; width: number; depth: number; capacity: number; agents: OfficeAgent[]; }
-export interface Assignment { agent: OfficeAgent; roomId: string; slot: number; }
-export const SWARM_ORDER: Team[] = ['studio','development','science','game','general'];
-export const ROOM_TITLES: Record<Team,string> = { studio:'Atelier',development:'Systems bay',game:'Play lab',science:'Observatory',general:'Quiet core' };
-export const ROOM_REST: Record<Team,string> = { studio:'Lounge',development:'Recharge',game:'Unwind',science:'Levitate',general:'Rest' };
-const ANCHORS: Record<Team,[number,number]> = { studio:[-8.5,7.2],development:[-8.5,-7.2],game:[8.5,7.2],science:[8.5,-7.2],general:[0,20] };
-export function roomDimensions(capacity: number) {
-  return {width:capacity<=5 ? Math.max(6,capacity*2.55+2.3) : 15.05,depth:12.05};
+export interface WorldBounds {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
 }
-export function planCampus(agents: OfficeAgent[]) {
-  const rooms: CampusRoom[]=[],assignments: Assignment[]=[];let annex=0;
-  for(const team of SWARM_ORDER){
-    const members=agents.filter(a=>a.team===team).sort((a,b)=>a.id.localeCompare(b.id));
-    for(let start=0;start<Math.max(1,members.length);start+=10){
-      const roomAgents=members.slice(start,start+10),capacity=Math.max(1,roomAgents.length);
-      const [x,z]=start===0?ANCHORS[team]:[(annex%2?1:-1)*8.5,-21.6-Math.floor(annex++/2)*14.4];
-      const id=`${team}-${start/10}`;
-      rooms.push({id,team,x,z,capacity,...roomDimensions(capacity),agents:roomAgents});
-      roomAgents.forEach((agent,slot)=>assignments.push({agent,roomId:id,slot}));
+export interface CampusRoom {
+  id: string;
+  team: Team;
+  x: number;
+  z: number;
+  width: number;
+  depth: number;
+  capacity: number;
+  agents: OfficeAgent[];
+}
+export interface Assignment {
+  agent: OfficeAgent;
+  homeRoomId: string;
+  roomId: string;
+  slot: number;
+  activity: ActivityKind;
+  seat: Seat;
+}
+
+export const SWARM_ORDER: Team[] = ['studio', 'development', 'science', 'game', 'general'];
+export const ROOM_TITLES: Record<Team, string> = {
+  studio: 'Atelier',
+  development: 'Systems bay',
+  game: 'Play lab',
+  science: 'Observatory',
+  general: 'Quiet core',
+};
+export const ROOM_REST: Record<Team, string> = {
+  studio: 'Lounge',
+  development: 'Recharge',
+  game: 'Unwind',
+  science: 'Levitate',
+  general: 'Rest',
+};
+
+const TEAM_RANK = new Map<Team, number>(SWARM_ORDER.map((team, idx) => [team, idx]));
+
+export function roomDimensions(teamOrCapacity: Team | number = 'studio'): { width: number; depth: number } {
+  if (typeof teamOrCapacity === 'string') {
+    const zone = zoneFootprint(teamOrCapacity);
+    return { width: zone.width, depth: zone.depth };
+  }
+  return { width: 14.4, depth: 10.8 };
+}
+
+function compareAgents(a: OfficeAgent, b: OfficeAgent): number {
+  const teamDiff = (TEAM_RANK.get(a.team) ?? 99) - (TEAM_RANK.get(b.team) ?? 99);
+  return teamDiff !== 0 ? teamDiff : a.id.localeCompare(b.id);
+}
+
+function stationDistanceSq(team: Team, station: CampusStation): number {
+  const home = zoneFootprint(team);
+  const dx = station.seat.x - home.x;
+  const dz = station.seat.z - home.z;
+  return dx * dx + dz * dz;
+}
+
+function fallbackPerch(agent: OfficeAgent, extraIndex: number, activity: ActivityKind): CampusStation {
+  const zone = zoneFootprint(agent.team);
+  const col = extraIndex % 11;
+  const row = Math.floor(extraIndex / 11);
+  const lx = -5.5 + col * 1.1;
+  const lz = Math.min(zone.depth / 2 - 0.55, 3.8 + row * 0.45);
+  return {
+    spec: {
+      id: `${agent.team}-extra-${extraIndex}`,
+      zone: agent.team,
+      lx,
+      lz,
+      rotation: 0,
+      aisleLz: zone.team === 'general' ? 3.85 : 4.55,
+      kind: 'lookout',
+      activity: 'lookout',
+      hasScreen: false,
+    },
+    roomId: zone.id,
+    slot: ZONE_STATION_SPECS[agent.team].length + 20 + extraIndex,
+    seat: {
+      id: `${agent.team}-extra-${extraIndex}`,
+      zone: agent.team,
+      x: Number((zone.x + lx).toFixed(4)),
+      z: Number((zone.z + lz).toFixed(4)),
+      rotation: 0,
+      kind: 'lookout',
+      activity,
+      index: extraIndex,
+      capacity: 128,
+      aisleZ: Number((zone.z + (zone.team === 'general' ? 3.85 : 4.55)).toFixed(4)),
+    },
+  };
+}
+
+/** Deterministic continuous-hall planner: 5 permanent zones, constant bounds, 66+ multi-activity stations. */
+export function planCampus(agents: OfficeAgent[]): {
+  rooms: CampusRoom[];
+  assignments: Assignment[];
+  bounds: WorldBounds;
+} {
+  const sorted = [...agents].sort(compareAgents);
+  const rooms: CampusRoom[] = SWARM_ORDER.map(team => {
+    const zone = zoneFootprint(team);
+    const members = sorted.filter(a => a.team === team);
+    return {
+      id: zone.id,
+      team,
+      x: zone.x,
+      z: zone.z,
+      width: zone.width,
+      depth: zone.depth,
+      capacity: ZONE_STATION_SPECS[team].length,
+      agents: members,
+    };
+  });
+
+  const used = new Set<string>();
+  const chosen = new Map<string, { station: CampusStation; activity: ActivityKind }>();
+  const desiredByAgent = new Map<string, ActivityKind>();
+
+  for (const agent of sorted) {
+    desiredByAgent.set(
+      agent.id,
+      resolveAgentActivity(agent.id, agent.team, agent.state, agent.activityKind),
+    );
+  }
+
+  // Pass 1: Home-zone exact activity station match so local residents never lose home stations to overflow.
+  for (const agent of sorted) {
+    const desired = desiredByAgent.get(agent.id)!;
+    const match = CAMPUS_STATIONS.find(
+      s => !used.has(s.spec.id) && s.spec.zone === agent.team && s.spec.activity === desired,
+    );
+    if (match) {
+      used.add(match.spec.id);
+      chosen.set(agent.id, { station: match, activity: desired });
     }
   }
-  return {rooms,assignments,bounds:boundsFor(rooms)};
+
+  // Pass 2: Cross-zone specialist station -> home active/rest fallback -> hall-wide fallback -> gallery perch.
+  let extraOverflow = 0;
+  for (const agent of sorted) {
+    if (chosen.has(agent.id)) continue;
+    const desired = desiredByAgent.get(agent.id)!;
+    const wantActive = isActiveActivity(desired);
+
+    const byDistance = (list: readonly CampusStation[]) =>
+      [...list].sort((a, b) => {
+        const d = stationDistanceSq(agent.team, a) - stationDistanceSq(agent.team, b);
+        return Math.abs(d) > 0.001 ? d : a.spec.id.localeCompare(b.spec.id);
+      });
+
+    const exactCrossZone = byDistance(
+      CAMPUS_STATIONS.filter(s => !used.has(s.spec.id) && s.spec.activity === desired),
+    )[0];
+
+    const homeCategory = CAMPUS_STATIONS.find(
+      s =>
+        !used.has(s.spec.id) &&
+        s.spec.zone === agent.team &&
+        isActiveActivity(s.spec.activity) === wantActive,
+    );
+
+    const hallCategory = byDistance(
+      CAMPUS_STATIONS.filter(
+        s => !used.has(s.spec.id) && isActiveActivity(s.spec.activity) === wantActive,
+      ),
+    )[0];
+
+    const anyStation = byDistance(CAMPUS_STATIONS.filter(s => !used.has(s.spec.id)))[0];
+
+    const perch =
+      OVERFLOW_STATIONS.find(s => !used.has(s.spec.id) && s.spec.zone === agent.team) ??
+      byDistance(OVERFLOW_STATIONS.filter(s => !used.has(s.spec.id)))[0];
+
+    const fallbackStation = wantActive ? (anyStation ?? perch) : (perch ?? anyStation);
+
+    const picked =
+      exactCrossZone ??
+      homeCategory ??
+      hallCategory ??
+      fallbackStation ??
+      fallbackPerch(agent, extraOverflow++, desired);
+
+    used.add(picked.spec.id);
+    chosen.set(agent.id, { station: picked, activity: desired });
+  }
+
+  const assignments: Assignment[] = sorted.map(agent => {
+    const { station, activity } = chosen.get(agent.id)!;
+    return {
+      agent,
+      homeRoomId: zoneFootprint(agent.team).id,
+      roomId: station.roomId,
+      slot: station.slot,
+      activity,
+      seat: { ...station.seat, activity },
+    };
+  });
+
+  return { rooms, assignments, bounds: boundsFor(rooms) };
 }
+
 export function boundsFor(rooms: CampusRoom[]): WorldBounds {
-  if(!rooms.length)return {minX:-8,maxX:8,minZ:-6,maxZ:6};
-  return {minX:Math.min(...rooms.map(r=>r.x-r.width/2)),maxX:Math.max(...rooms.map(r=>r.x+r.width/2)),minZ:Math.min(...rooms.map(r=>r.z-r.depth/2)),maxZ:Math.max(...rooms.map(r=>r.z+r.depth/2))};
+  if (!rooms.length) return { minX: -8, maxX: 8, minZ: -6, maxZ: 6 };
+  return {
+    minX: Math.min(...rooms.map(r => r.x - r.width / 2)),
+    maxX: Math.max(...rooms.map(r => r.x + r.width / 2)),
+    minZ: Math.min(...rooms.map(r => r.z - r.depth / 2)),
+    maxZ: Math.max(...rooms.map(r => r.z + r.depth / 2)),
+  };
 }

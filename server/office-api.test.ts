@@ -166,3 +166,16 @@ test('GET returns only the validated snapshot with safe response headers', async
     assert.equal(response.headers.get('access-control-allow-origin'), null);
   } finally { await close(server); }
 });
+
+test('validateSnapshot permits allowlisted activityKind on agents and rejects unknown or private activityKind', () => {
+  const payload = snapshot();
+  Object.assign(payload.agents[0], { activityKind: 'reasoning' });
+  const validated = validateSnapshot(payload);
+  assert.equal(validated.agents[0].activityKind, 'reasoning');
+
+  for (const invalid of ['PRIVATE_KIND', '', null, undefined, 42, { kind: 'tool' }]) {
+    const mutated = snapshot();
+    Object.assign(mutated.agents[0], { activityKind: invalid });
+    assert.throws(() => validateSnapshot(mutated), `must reject activityKind=${String(invalid)}`);
+  }
+});

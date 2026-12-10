@@ -31,9 +31,9 @@ test('tabless desktop observes an actual Python/SQLite counter increase and link
     'import sys,pathlib;sys.path.insert(0,sys.argv[1]);from bridge.tests.test_collect import CollectorTests;CollectorTests().create_store(pathlib.Path(sys.argv[2]))',root,home],{timeout:6000,windowsHide:true});
   const db=new DatabaseSync(join(home,'state.db'));
   const now=Date.now()/1000, pidns=process.platform==='linux'?':pidns='+readlinkSync('/proc/self/ns/pid').slice(5,-1):'';
-  function add(id:string,source:string,parent:string|null,count:number){
-    db.prepare('INSERT INTO sessions(id,source,profile_name,parent_session_id,last_activity_at,title,tool_call_count) VALUES (?,?,?,?,?,?,?)')
-      .run(id,source,'default',parent,now,'PRIVATE_TITLE',count);
+  function add(id:string,source:string,parent:string|null,count:number,reasoning=0,output=0){
+    db.prepare('INSERT INTO sessions(id,source,profile_name,parent_session_id,last_activity_at,title,tool_call_count,reasoning_tokens,output_tokens) VALUES (?,?,?,?,?,?,?,?,?)')
+      .run(id,source,'default',parent,now,'PRIVATE_TITLE',count,reasoning,output);
     db.prepare('INSERT INTO session_turn_leases VALUES (?,?,?,?)').run(id,`pid=${process.pid}${pidns}:turn=PRIVATE_FIXTURE`,now-1,now+120);
   }
   const reservation=createServer().listen(0,'127.0.0.1'); await once(reservation,'listening');
@@ -44,25 +44,29 @@ test('tabless desktop observes an actual Python/SQLite counter increase and link
   const read=async()=>{const res=await fetch(endpoint,{signal:AbortSignal.timeout(2000)});assert.equal(res.status,200);return parseTraceWindow(await res.json());};
   let at:number,latest:number;
   try {
-    db.exec('ALTER TABLE sessions ADD COLUMN tool_call_count INTEGER');add('PRIVATE_PARENT','desktop',null,7);
+    db.exec('ALTER TABLE sessions ADD COLUMN tool_call_count INTEGER; ALTER TABLE sessions ADD COLUMN reasoning_tokens INTEGER; ALTER TABLE sessions ADD COLUMN output_tokens INTEGER');
+    add('PRIVATE_PARENT','desktop',null,7,120,40);
     assert.equal(await history.start(server),true);
     let first=await read();const deadline=Date.now()+6000;
     while(!first.frames.length && Date.now()<deadline){await delay(40);first=await read();}
     const a=first.frames[0];assert.ok(a);assert.equal(a.coverage,'verified');assert.equal(a.actors.length,1);
-    assert.deepEqual([a.actors[0].kind,a.actors[0].signal],['session','presence']);at=a.atMs;
-    db.prepare('UPDATE sessions SET tool_call_count=? WHERE id=?').run(8,'PRIVATE_PARENT');add('PRIVATE_CHILD','subagent','PRIVATE_PARENT',0);
+    assert.deepEqual([a.actors[0].kind,a.actors[0].signal,a.actors[0].activity],['session','presence','synthesis']);at=a.atMs;
+    db.prepare('UPDATE sessions SET tool_call_count=?, reasoning_tokens=? WHERE id=?').run(8,500,'PRIVATE_PARENT');
+    add('PRIVATE_CHILD','subagent','PRIVATE_PARENT',0,0,0);
     // No open browser, no live/history requests and no manual sampler call for an entire real interval.
     await delay(TRACE_CADENCE_MS+50);
     let next=await read();const finish=Date.now()+8500;
     while(next.lastMs===at && Date.now()<finish){await delay(80);next=await read();}
     const b=next.frames.at(-1)!; latest=b.atMs;
     assert.ok(latest>at);assert.equal(b.coverage,'verified');assert.equal(b.actors.length,2);
-    assert.equal(b.actors.find(x=>x.id===a.actors[0].id)?.signal,'tool');
-    assert.equal(b.actors.find(x=>x.kind==='subagent')?.parentId,a.actors[0].id);
-    assert.doesNotMatch(JSON.stringify(next),/PRIVATE_|tool_call_count|meters|profileId|command/);
+    const parentActor = b.actors.find(x=>x.id===a.actors[0].id);
+    const childActor = b.actors.find(x=>x.kind==='subagent');
+    assert.deepEqual([parentActor?.signal,parentActor?.activity],['tool','tool']);
+    assert.deepEqual([childActor?.parentId,childActor?.activity],[a.actors[0].id,'collab']);
+    assert.doesNotMatch(JSON.stringify(next),/PRIVATE_|tool_call_count|reasoning_tokens|output_tokens|meters|facets|profileId|command/);
   } finally {db.close();await server.close();}
   const reopened=openHistory(dir,[web]);
   try {assert.deepEqual(reopened.read({end:latest!},latest!+7_200_000).frames.map(f=>f.atMs),[at!,latest!]);}
   finally {reopened.close();}
-  assert.doesNotMatch(readFileSync(join(dir,'recordings.sqlite3')).toString('latin1'),/PRIVATE_|tool_call_count|Verified in-flight work/);
+  assert.doesNotMatch(readFileSync(join(dir,'recordings.sqlite3')).toString('latin1'),/PRIVATE_|tool_call_count|reasoning_tokens|output_tokens|facets|Verified in-flight work/);
 });

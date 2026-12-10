@@ -5,7 +5,7 @@ import { BlockList, isIP } from 'node:net';
 import { resolveOfficePython } from './python-runtime.ts';
 import { resolve } from 'node:path';
 import type { Plugin } from 'vite';
-import type { OfficeAgent, OfficeSnapshot } from '../src/domain/types.ts';
+import { isActivityKind, type ActivityKind, type OfficeAgent, type OfficeSnapshot } from '../src/domain/types.ts';
 import { participantDetails } from '../src/domain/snapshot.ts';
 import type { HistoryQuery, ReadHistory } from './history.ts';
 
@@ -66,7 +66,7 @@ export function validateSnapshot(value: unknown): OfficeSnapshot {
   ensure(Array.isArray(root.warnings) && root.warnings.length <= 12 && root.warnings.every(w => typeof w === 'string' && WARNINGS.has(w)));
   const ids = new Set<string>();
   const agents = root.agents.map((value): OfficeAgent => {
-    const row = object(value, ['id', 'name', 'role', 'team', 'state', 'observedAt', 'activity'], ['lastActiveAt', 'activeSessions']);
+    const row = object(value, ['id', 'name', 'role', 'team', 'state', 'observedAt', 'activity'], ['lastActiveAt', 'activeSessions', 'activityKind']);
     ensure(typeof row.id === 'string' && row.id.length <= 64 && /^(?:default|(?:studio|dev|game|science)-[a-z0-9]+(?:-[a-z0-9]+)*)$/.test(row.id));
     ensure(!ids.has(row.id)); ids.add(row.id);
     const isDefault = row.id === 'default';
@@ -79,12 +79,16 @@ export function validateSnapshot(value: unknown): OfficeSnapshot {
         && row.activeSessions >= 0 && row.activeSessions <= 10000);
       ensure(row.activeSessions === 0 || row.state === 'working');
     }
+    if (Object.hasOwn(row, 'activityKind')) {
+      ensure(isActivityKind(row.activityKind));
+    }
     ensure(row.observedAt === root.observedAt && (row.lastActiveAt === undefined || row.lastActiveAt === null || iso(row.lastActiveAt)));
     ensure(typeof row.activity === 'string' && ACTIVITIES.has(row.activity));
     return {
       id: row.id, name: row.name, role: row.role, team: row.team as OfficeAgent['team'],
       state: row.state as OfficeAgent['state'], observedAt: row.observedAt as string,
       ...(Object.hasOwn(row, 'lastActiveAt') ? {lastActiveAt: row.lastActiveAt as string | null} : {}), activity: row.activity,
+      ...(Object.hasOwn(row, 'activityKind') ? {activityKind: row.activityKind as ActivityKind} : {}),
       ...(Object.hasOwn(row, 'activeSessions') ? {activeSessions: row.activeSessions as number} : {}),
     };
   });

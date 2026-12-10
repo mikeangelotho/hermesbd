@@ -54,17 +54,21 @@ test('an empty recording preserves orbit and zoom on entry and exit; subsequent 
     const { position } = campusCamera(planCampus(live).bounds, viewport.width, viewport.height);
     return { position: position.map(n => expect.closeTo(n, 8)), zoom: 1 };
   }
-  expect(await poseAt(11, 6), 'initial live annex is framed').toEqual(fitted());
+  expect(planCampus(profiles).bounds).toEqual(planCampus(profiles.slice(0, 1)).bounds);
+  expect(await poseAt(11, 5), 'initial live continuous hall is framed').toEqual(fitted());
   const fromLive = await orbitAndZoom();
   await page.getByRole('button', { name: 'Open braindance editor' }).click();
   await expect(page.getByTestId('trace-sample')).toHaveText('No recordings yet');
   expect.soft(await poseAt(0, 5), 'opening the empty hour').toEqual(fromLive);
   const fromEditor = await orbitAndZoom(); // The user can change their mind inside the editor, too.
   await page.getByRole('button', { name: 'Close editor' }).click();
-  expect.soft(await poseAt(11, 6), 'closing the empty hour').toEqual(fromEditor);
+  expect.soft(await poseAt(11, 5), 'closing the empty hour').toEqual(fromEditor);
 
   live = profiles.slice(0, 1);
   await page.getByRole('button', { name: 'Open status' }).click();
   await page.getByRole('button', { name: 'Refresh status' }).click();
-  expect(await poseAt(1, 5), 'a genuine live footprint change still fits').toEqual(fitted());
+  expect(await poseAt(1, 5), 'constant continuous-hall bounds preserve manual orbit/zoom across live roster changes').toEqual(fromEditor);
+  await page.keyboard.press('Escape');
+  await canvas.press('Home');
+  await expect.poll(async () => (await draw()).pose, { message: 'explicit reset frames the continuous hall' }).toEqual(fitted());
 });

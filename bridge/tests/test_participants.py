@@ -363,3 +363,51 @@ class ParticipantTests(unittest.TestCase):
         self.home.rename(self.home.with_name("old-installation"))
         self.store.create_store(self.home)  # same path and session identifier, distinct local installation
         self.assertNotEqual(first, alias())
+
+    def test_structural_activity_kinds_classify_collab_ops_and_verified_compression_locks_only(self):
+        self.heartbeat()
+        self.store.execute(self.home, """
+            CREATE TABLE compression_locks (
+                session_id TEXT PRIMARY KEY, holder TEXT, acquired_at REAL, expires_at REAL
+            )
+        """)
+        self.session("PRIVATE_PARENT", "desktop")
+        self.lease("PRIVATE_PARENT")
+        self.session("PRIVATE_CHILD", "subagent", "PRIVATE_PARENT")
+        self.worker("PRIVATE_CHILD")
+        self.session("PRIVATE_CRON", "cron")
+        self.lease("PRIVATE_CRON")
+        self.session("PRIVATE_KANBAN", "desktop")
+        self.store.execute(self.home, "INSERT INTO worker_executions VALUES (?,?,?,?,?)",
+                           ("PRIVATE_KANBAN", "kanban", 1, 2, "running"))
+        self.session("PRIVATE_COMPACT", "desktop")
+        self.lease("PRIVATE_COMPACT")
+        self.store.execute(self.home, "INSERT INTO compression_locks VALUES (?,?,?,?)",
+                           ("PRIVATE_COMPACT", self.holder, self.now, self.now + 120))
+        self.session("PRIVATE_SOLO", "desktop")
+        self.lease("PRIVATE_SOLO")
+        # Expired or unverified compression locks must never claim research or degrade coverage.
+        self.store.execute(self.home, "INSERT INTO compression_locks VALUES (?,?,?,?)",
+                           ("PRIVATE_SOLO", "pid=2147483647:turn=PRIVATE_DEAD_LOCK", self.now, self.now + 120))
+
+        snap = self.store.run_collector()
+        self.assertEqual(snap["sourceHealth"], "connected")
+        people = snap["participants"]
+        self.assertEqual(len(people), 6)
+        by_kind = {}
+        for row in people:
+            by_kind.setdefault(row.get("activityKind"), []).append(row)
+        self.assertEqual(len(by_kind["collab"]), 2)
+        self.assertEqual(sorted(p["kind"] for p in by_kind["collab"]), ["session", "subagent"])
+        self.assertEqual(len(by_kind["ops"]), 2)
+        self.assertEqual(len(by_kind["research"]), 1)
+        self.assertEqual(len(by_kind[None]), 1)
+        self.assertNotIn("PRIVATE_", json.dumps(snap))
+
+        # Active verified compression lock overrides collab when a parent compacts mid-delegation.
+        self.store.execute(self.home, "INSERT INTO compression_locks VALUES (?,?,?,?)",
+                           ("PRIVATE_PARENT", self.holder, self.now, self.now + 120))
+        compacted = self.store.run_collector()
+        parent_row = next(p for p in compacted["participants"]
+                          if p["id"] in {r["id"] for r in by_kind["collab"] if r["kind"] == "session"})
+        self.assertEqual(parent_row.get("activityKind"), "research")
