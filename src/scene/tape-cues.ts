@@ -51,28 +51,37 @@ function captionMaterial(assets: Assets, caption: CaptionText) {
   const map = assets.texture(256, 80, ctx => {
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
-    // A cut-corner instrument tag and pointer rather than a dialogue balloon.
+    // Chamfered precision BD instrument callout tag + targeting reticle dot
+    ctx.fillStyle = ink;
     ctx.beginPath();
-    ctx.moveTo(12, 75);
-    ctx.lineTo(26, 57);
-    ctx.lineTo(40, 57);
+    ctx.arc(12, 74, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(12, 74);
+    ctx.lineTo(24, 57);
+    ctx.lineTo(42, 57);
     ctx.strokeStyle = ink;
-    ctx.lineWidth = 3;
+    ctx.lineWidth = 2.6;
     ctx.stroke();
 
     ctx.beginPath();
-    ctx.moveTo(20, 4);
-    ctx.lineTo(242, 4);
-    ctx.lineTo(251, 13);
-    ctx.lineTo(251, 51);
+    ctx.moveTo(20, 5);
+    ctx.lineTo(241, 5);
+    ctx.lineTo(251, 15);
+    ctx.lineTo(251, 50);
     ctx.lineTo(244, 57);
     ctx.lineTo(20, 57);
     ctx.closePath();
     ctx.fillStyle = bg;
     ctx.fill();
-    ctx.lineWidth = 2.5;
+    ctx.lineWidth = 2;
     ctx.strokeStyle = border;
     ctx.stroke();
+
+    // Accent bar along left spine of tag
+    ctx.fillStyle = ink;
+    ctx.fillRect(20, 5, 4, 52);
 
     ctx.strokeStyle = ink;
     ctx.lineWidth = 3.8;

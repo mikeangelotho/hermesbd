@@ -69,16 +69,27 @@ export function interiorSurface(lights: InteriorLighting, deck: boolean) {
           float slot=.5+.5*cos(p.z*20.5);
           ink*=1.0-gutter*(.38+.42*slot*(1.0-smoothstep(.08,.22,pixel)));
           ink+=vec3(.010,.014,.015)*lineAt(abs(side-.19),.023,pixel)*inRun;
-          // Beyond the serviced footprint, the same surface loses coherence in broken strips.
+          // Beyond the serviced footprint, the same surface loses coherence in crisp LiDAR scan strips.
           float edge=min(min(vSides.x,vSides.y),min(p.z-uDepth.x,uDepth.y-p.z));
-          float confidence=smoothstep(-1.0,1.35,edge+(mottle-.52)*1.65);
-          if(edge<-.045 && edge*.32+mottle*.75+broad*.25<.21)discard;
-          ink*=.10+.90*confidence;
-          float lip=(1.0-smoothstep(.05,1.25,abs(edge)))*smoothstep(.40,.80,mottle);
-          ink+=vec3(.009,.025,.030)*lip*smoothstep(.61,.94,hash(floor(uv*vec2(3.5,10.0))));
+          float tear=hash(floor(vec2(p.x*.9,p.z*5.2)));
+          float strip=hash(floor(vec2(p.x*3.6,p.z*1.1)));
+          float confidence=smoothstep(-.45,2.45,edge+(mottle-.48)*1.75+(tear-.5)*1.15);
+          if(edge<.22 && edge*.30+mottle*.52+broad*.18+tear*.24+strip*.14<.44)discard;
+          ink=mix(vec3(.003,.007,.020),ink,.08+.92*confidence);
+          float frontier=(1.0-smoothstep(.02,1.65,abs(edge)))*smoothstep(.35,.82,tear*.6+mottle*.4);
+          ink+=vec3(.014,.038,.072)*frontier*smoothstep(.52,.94,hash(floor(uv*vec2(5.5,14.0))));
         #else
-          // Dirt collects at the foot of the wall, leaving the lit high edges clearer.
-          ink*=.72+.28*smoothstep(.1,1.35,p.y);
+          // Service walls dissolve in fine horizontal LiDAR scan-bands along the upper rim and outer wings.
+          float band=hash(floor(vec2(p.x*2.4+p.z*2.4,p.y*14.0)));
+          float block=hash(floor(vec2(p.x*.75+p.z*.75,p.y*5.2)));
+          float wing=smoothstep(12.4,17.2,abs(p.x))+smoothstep(1.2,5.5,p.z);
+          float topErode=smoothstep(1.78,3.55,p.y)+wing*.42;
+          float erodeScore=topErode*(.76-.38*band-.28*block-.22*broad);
+          if(topErode>.12 && erodeScore>.25)discard;
+          float cutRim=smoothstep(.16,.25,erodeScore)*step(.12,topErode);
+          float topFade=1.0-clamp(topErode,0.0,1.0)*.72*(.52+.48*broad);
+          ink=mix(vec3(.003,.008,.024),ink*(.74+.26*smoothstep(.1,1.35,p.y)),topFade);
+          ink+=vec3(.020,.052,.098)*cutRim;
         #endif
         // Intermittent resolved striations follow the material plane. Fine marks average
         // away in a distant view instead of changing phase as the camera moves.

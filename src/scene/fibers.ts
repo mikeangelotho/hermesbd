@@ -22,10 +22,48 @@ export function createFiberField(): { group: THREE.Group; tick(time: number, red
       vertex(new THREE.Vector3(x,y+.08+(line%3)*.035,z),(i+.4)/24,phase,.25);
     }
   }
-  for(let i=0;i<96;i++){
-    const x=Math.sin(i*17.31)*17,z=Math.cos(i*4.13)*13;
-    vertex(new THREE.Vector3(x,.062,z),0,-1,0);
-    vertex(new THREE.Vector3(x+.10+(i%4)*.06,.062,z),1,-1,0);
+  // Calibrated orthogonal isometric spatial grid ticks outside the campus footprint
+  for (let gx = -28; gx <= 28; gx += 4) {
+    for (let gz = -22; gz <= 26; gz += 4) {
+      if (Math.abs(gx) < 17.5 && gz > -16 && gz < 21) continue;
+      const dist = Math.hypot(gx * 0.95, (gz - 2) * 1.05);
+      if (dist > 31) continue;
+      const tick = dist < 24 ? 0.24 : 0.16;
+      vertex(new THREE.Vector3(gx - tick, 0.04, gz), 0, -1, 0);
+      vertex(new THREE.Vector3(gx + tick, 0.04, gz), 1, -1, 0);
+      vertex(new THREE.Vector3(gx, 0.04, gz - tick), 0, -1, 0);
+      vertex(new THREE.Vector3(gx, 0.04, gz + tick), 1, -1, 0);
+    }
+  }
+  // Peripheral BD volumetric horizon frame arcs + elevation calibration ticks
+  for(let ring=0;ring<3;ring++){
+    const radius=20.4+ring*3.6,segs=36;
+    const phase=((ring*1.618)%1)*Math.PI*2;
+    const elev=ring===0?.04:ring===1?.88:1.85;
+    for(let s=0;s<segs;s++){
+      if((s*5+ring*3)%7<3)continue;
+      const a0=(s/segs)*Math.PI*2+ring*.19,a1=((s+.52)/segs)*Math.PI*2+ring*.19;
+      const x0=Math.cos(a0)*radius*1.05,z0=Math.sin(a0)*radius*.93+2.1;
+      const x1=Math.cos(a1)*radius*1.05,z1=Math.sin(a1)*radius*.93+2.1;
+      vertex(new THREE.Vector3(x0,elev,z0),s/segs,phase,0);
+      vertex(new THREE.Vector3(x1,elev,z1),(s+.52)/segs,phase,0);
+      if(s%6===0){
+        vertex(new THREE.Vector3(x0,elev,z0),s/segs,phase,0);
+        vertex(new THREE.Vector3(x0,elev+.26,z0),(s+.1)/segs,phase,0);
+      }
+    }
+  }
+  for(let col=0;col<32;col++){
+    const angle=(col/32)*Math.PI*2+.17;
+    const radius=19.8+((col*7)%4)*2.7;
+    const x=Math.cos(angle)*radius*1.02,z=Math.sin(angle)*radius*.92+2.0;
+    const phase=((col*.61803398875)%1)*Math.PI*2;
+    const steps=4+(col%4);
+    for(let k=0;k<steps;k++){
+      const y=.18+k*.62;
+      vertex(new THREE.Vector3(x,y,z),k/8,phase,.14);
+      vertex(new THREE.Vector3(x,y+.22,z),(k+.5)/8,phase,.14);
+    }
   }
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -43,7 +81,7 @@ export function createFiberField(): { group: THREE.Group; tick(time: number, red
     fragmentShader: `uniform float uTime; uniform vec3 uColor; varying float vAlong; varying float vPhase;
       void main() { float distance = abs(fract(vAlong - uTime * .019 + vPhase) - .5);
         float pulse = exp(-distance * distance * 1900.0);
-        float alpha = vPhase < 0.0 ? .115 : .075 + pulse * .42;
+        float alpha = vPhase < 0.0 ? .14 : .145 + pulse * .46;
         gl_FragColor = vec4(mix(uColor, vec3(.72, .83, 1.0), pulse * .65), alpha);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>

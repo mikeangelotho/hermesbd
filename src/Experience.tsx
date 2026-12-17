@@ -18,7 +18,7 @@ type Panel = 'team' | 'view' | 'status' | 'help' | 'agent';
 const TITLES = PANEL_TITLES;
 function Dot(props: { state: string }) { return <span class={`state-dot ${props.state}`} aria-hidden="true"/>; }
 function Avatar(props: { agent: OfficeAgent; large?: boolean }) {
-  return <span class={`avatar signal-avatar ${props.large ? 'large' : ''}`} style={{ '--avatar-color': agentColor(props.agent.id) }} aria-hidden="true"><span class="avatar-shell"/><span class="avatar-lens"/><span class="avatar-core"/></span>;
+  return <span class={`avatar signal-avatar ${props.large ? 'large' : ''}`} data-team={props.agent.team} data-state={props.agent.state} style={{ '--avatar-color': agentColor(props.agent.id) }} aria-hidden="true"><span class="avatar-shell"/><span class="avatar-lens"/><span class="avatar-core"/></span>;
 }
 export default function Experience() {
   let savedView: string | null = null;
@@ -224,9 +224,16 @@ export default function Experience() {
         </div>
       </div>
       <Show when={!ambient()}>
-      <div class="campus-heading" aria-hidden={panel() ? true : undefined}><span class="campus-kicker">OFFICE HOURS / SHARED SPACE</span><span class="campus-title">{team() === 'all' ? 'Swarm overview' : ROOM_TITLES[team() as Team]}</span><span class="campus-meta">Campus · {campusActivity()}<Show when={display().coverage === 'verified'}> · {agents().length} observed</Show></span></div>
+      <div class="campus-heading" data-active={working() > 0 ? 'true' : 'false'} aria-hidden={panel() ? true : undefined}>
+        <span class="campus-kicker">OFFICE HOURS / SHARED SPACE</span>
+        <span class="campus-title">{team() === 'all' ? 'Swarm overview' : ROOM_TITLES[team() as Team]}</span>
+        <span class="campus-meta">
+          {team() === 'all' ? 'Campus' : TEAM_LABELS[team() as Team]} · <span class="campus-live-dot" aria-hidden="true"/><b>{team() === 'all' ? campusActivity() : activity(working())}</b>
+          <Show when={display().coverage === 'verified'}> · {team() === 'all' ? `${agents().length} observed` : `${roomAgents().length} in zone`}</Show>
+        </span>
+      </div>
       <div class="room-markers" aria-label="Swarm rooms" aria-hidden={panel() ? true : undefined} inert={Boolean(panel())}>
-        <Index each={roomLabels()}>{room=><Show when={room().visible}><button class={`room-marker ${room().working ? 'has-work' : ''}`} style={{left:`${room().x}px`,top:`${room().y}px`}} title={`Focus ${TEAM_LABELS[room().team]}`} onClick={()=>switchTeam(room().team)}><span class="room-marker-title">{room().title}<Icon name="arrow" size={11}/></span>{' '}<span class="room-marker-meta"><i/>{activity(room().working)}<Show when={display().coverage === 'verified'}><span> / {room().total}</span></Show></span></button></Show>}</Index>
+        <Index each={roomLabels()}>{room=><Show when={room().visible}><button class={`room-marker ${room().working ? 'has-work' : ''}`} data-load={display().coverage === 'verified' && room().total && room().working / room().total >= 0.75 ? 'high' : 'normal'} style={{left:`${room().x}px`,top:`clamp(82px, ${room().y}px, calc(100dvh - 88px))`,'--load':display().coverage === 'verified' && room().total ? `${Math.round((room().working / room().total) * 100)}%` : '0%'}} title={`Focus ${TEAM_LABELS[room().team]}`} onClick={()=>switchTeam(room().team)}><span class="room-marker-title">{room().title}<Icon name="arrow" size={11}/></span>{' '}<span class="room-marker-meta"><i/>{activity(room().working)}<Show when={display().coverage === 'verified'}><span> / {room().total}</span></Show></span><Show when={display().coverage === 'verified'}><span class="room-marker-bar" aria-hidden="true"><b/></span></Show></button></Show>}</Index>
       </div>
       <div class="world-dock" role="toolbar" aria-label="Office controls" onKeyDown={moveToolbarFocus} aria-hidden={panel() ? true : undefined} inert={Boolean(panel())}>
         <span class={`mode-indicator ${connected() ? 'connected' : ''}`} data-testid="source-indicator"
@@ -257,18 +264,25 @@ export default function Experience() {
             return <IconControl icon={TEAM_ICONS[t]} label={`${TEAM_LABELS[t]}, ${summary()}`} badge={rosterBadge(count())} pressed={team() === t} tipAlign={t === 'general' ? 'start' : t === 'science' ? 'end' : 'center'} onClick={() => switchTeam(t)}/>;
           }}</For></nav>
           <label class="search-field"><Icon name="search" size={17}/><input data-panel-focus aria-label="Find an agent" placeholder="Find an agent…" value={search()} onInput={e => setSearch(e.currentTarget.value)}/><Show when={search()}><button aria-label="Clear search" onClick={() => setSearch('')}><Icon name="close" size={16}/></button></Show></label>
-          <div class="roster-filters" role="group" aria-label="Agent filter"><IconControl icon="users" label="Everyone" pressed={!onlyWorking()} tipAlign="start" onClick={() => setOnlyWorking(false)}/><IconControl icon="monitor" label={`Working, ${display().coverage === 'verified' ? rosterCount(working()) : activity(working())}`} pressed={onlyWorking()} badge={display().coverage === 'verified' ? working() : working() ? `${working()}+` : undefined} onClick={() => setOnlyWorking(true)}/></div>
-          <div class="agent-list"><For each={filtered()} fallback={<p class="empty-message">{data.loading() ? 'Checking who’s here…' : display().coverage === 'unknown' ? 'Activity unknown. Open Status for the connection.' : search() || onlyWorking() ? (display().coverage === 'partial' ? 'No matching observed agents.' : 'No matching agents.') : 'No observations yet. Open Status for the connection.'}</p>}>{a => <button data-testid="agent-row" class="agent-row" onClick={() => chooseAgent(a.id)}><Avatar agent={a}/><span class="agent-copy"><span class="agent-name">{a.name}</span><span class="agent-state"><Dot state={a.state}/>{stateLabel(a)}</span><Show when={sessionCount(a.activeSessions)}>{label => <span class="session-count"><Icon name="message" size={11}/>{label()} active {a.activeSessions === 1 ? 'session' : 'sessions'}</span>}</Show></span><Icon name="arrow" size={16}/></button>}</For></div>
+          <div class="roster-filters" role="group" aria-label="Agent filter">
+            <div class="roster-filter-buttons">
+              <IconControl icon="users" label="Everyone" pressed={!onlyWorking()} tipAlign="start" onClick={() => setOnlyWorking(false)}/>
+              <IconControl icon="monitor" label={`Working, ${display().coverage === 'verified' ? rosterCount(working()) : activity(working())}`} pressed={onlyWorking()} badge={display().coverage === 'verified' ? working() : working() ? `${working()}+` : undefined} onClick={() => setOnlyWorking(true)}/>
+            </div>
+            <span class="roster-scope-meta" aria-hidden="true">{onlyWorking() ? `${filtered().length} working` : display().coverage === 'verified' ? `${working()} working · ${roomAgents().length} observed` : activity(working())}</span>
+          </div>
+          <div class="agent-list"><For each={filtered()} fallback={<p class="empty-message">{data.loading() ? 'Checking who’s here…' : display().coverage === 'unknown' ? 'Activity unknown. Open Status for the connection.' : search() || onlyWorking() ? (display().coverage === 'partial' ? 'No matching observed agents.' : 'No matching agents.') : 'No observations yet. Open Status for the connection.'}</p>}>{a => <button data-testid="agent-row" class="agent-row" onClick={() => chooseAgent(a.id)}><Avatar agent={a}/><span class="agent-copy"><span class="agent-name">{a.name}</span><span class="agent-state"><Dot state={a.state}/>{stateLabel(a)}</span><Show when={sessionCount(a.activeSessions)}>{label => <span class="session-count"><Icon name="message" size={11}/>{label()} active {a.activeSessions === 1 ? 'session' : 'sessions'}</span>}</Show></span><Icon name="arrow" size={15}/></button>}</For></div>
           <div class="panel-foot"><Show when={display().coverage === 'verified'} fallback={<span>{activity(working())}{display().coverage === 'partial' ? ' · Partial coverage' : ''}</span>}>
-            <span class="summary-stat" title="At desks"><Icon name="monitor" size={14}/><span aria-hidden="true">{working()+attention()}</span><span class="sr-only">{working()+attention()} at desks</span></span>
-            <span class="summary-stat" title="At rest"><Icon name="couch" size={14}/><span aria-hidden="true">{resting()}</span><span class="sr-only">{resting()} at rest</span></span>
-            <span class="summary-stat" title="Agents in this room"><Icon name="users" size={14}/><span aria-hidden="true">{roomAgents().length}</span><span class="sr-only">{roomAgents().length} agents in this room</span></span>
+            <span class="summary-stat" title="At desks (working, waiting, or blocked)"><Icon name="monitor" size={13}/><span aria-hidden="true"><b>{working()+attention()}</b> seated</span><span class="sr-only">{working()+attention()} at desks</span></span>
+            <span class="summary-stat" title="At rest (idle or paused)"><Icon name="couch" size={13}/><span aria-hidden="true"><b>{resting()}</b> resting</span><span class="sr-only">{resting()} at rest</span></span>
+            <span class="summary-stat" title="Agents in this room"><Icon name="users" size={13}/><span aria-hidden="true"><b>{roomAgents().length}</b> total</span><span class="sr-only">{roomAgents().length} agents in this room</span></span>
           </Show></div>
         </Show>
         <Show when={panel() === 'agent'}><section class="agent-inspector" data-testid="agent-inspector">
           <Show when={chosen()} fallback={<p role="status">No longer observed in the current roster.</p>}>{agent => <>
-            <div class="inspector-person"><Avatar agent={agent()} large/><div><h3>{agent().name}</h3><span class="agent-state"><Dot state={agent().state}/>{stateLabel(agent())}</span></div></div>
+            <div class="inspector-person"><Avatar agent={agent()} large/><div><h3>{agent().name}</h3><div class="inspector-badges"><span class="agent-state"><Dot state={agent().state}/>{stateLabel(agent())}</span><span class="inspector-team-tag" data-team={agent().team}>{TEAM_LABELS[agent().team]}</span></div></div></div>
             <Show when={agentActivityFacts(agent(), mode())}>{info => <div class="inspector-facts" data-testid="inspector-activity">
+              <div><span>Zone</span><strong>{ROOM_TITLES[agent().team]}</strong></div>
               <div><span>Station</span><strong>{info().station}</strong></div>
               <div><span>Activity</span><strong>{info().label}</strong></div>
             </div>}</Show>
@@ -278,16 +292,18 @@ export default function Experience() {
               <Show when={facts().children > 0}><div><dt>Observed children</dt><dd>{facts().children}</dd></div></Show>
             </dl>}</Show>
             <Show when={agent().activeSessions !== undefined}><dl class="status-facts"><div><dt>{mode() === 'demo' ? 'Simulated active sessions' : 'Active general sessions'}</dt><dd>{sessionCount(agent().activeSessions) ?? 'Unverified'}</dd></div></dl></Show>
-            <p>{mode() === 'demo' ? 'Simulated activity. This character is not a running agent.' : agent().activity}</p>
+            <p class="inspector-note">{mode() === 'demo' ? 'Simulated activity. This character is not a running agent.' : agent().activity}</p>
           </>}</Show>
           <div class="panel-actions"><IconControl icon="back" label="Back to your team" autoFocus tipAlign="start" onClick={() => openPanel('team')}/><span class="readonly-caption"><Icon name="lock" size={13}/>Read-only</span></div>
         </section></Show>
         <Show when={panel() === 'view'}>
+          <span class="panel-section-label">Camera</span>
           <div class="camera-controls" role="toolbar" aria-label="Camera controls" onKeyDown={moveToolbarFocus}>
             <IconControl icon="minus" label="Zoom out" autoFocus onClick={() => handle?.zoom(-1)}/>
             <IconControl icon="reset" label="Reset view" onClick={() => handle?.reset()}/>
             <IconControl icon="plus" label="Zoom in" onClick={() => handle?.zoom(1)}/>
           </div>
+          <span class="panel-section-label">Environment</span>
           <div class="environment-controls" role="group" aria-label="Environment controls">
             <IconControl icon={night() ? 'moon' : 'sun'} label={night() ? 'Switch to daylight' : 'Switch to evening'} active={night()} class="environment-control" tipAlign="start" onClick={() => setNight(v => !v)}/>
             <IconControl icon={motion() ? 'pause' : 'motion'} label={motion() ? 'Pause animation' : 'Resume animation'} pressed={!motion()} class="environment-control" onClick={() => setMotion(v => !v)}/>
@@ -297,18 +313,18 @@ export default function Experience() {
           <p class="gesture-hint"><Icon name="compass" size={15}/><span>Drag to orbit · scroll to zoom</span></p>
         </Show>
         <Show when={panel() === 'status'}>
-          <div class="status-source-bar"><div class="source-switch" role="group" aria-label="Data source">
+          <div class="status-source-bar"><div class="source-switch-wrap"><span class="panel-section-label">Source</span><div class="source-switch" role="group" aria-label="Data source">
             <IconControl icon="activity" label="Live" autoFocus={mode() === 'live'} pressed={mode() === 'live'} tipAlign="start" onClick={() => setMode('live')}/>
             <Show when={!ambient()}><IconControl icon="cube" label="Demo" autoFocus={mode() === 'demo'} pressed={mode() === 'demo'} onClick={() => setMode('demo')}/></Show>
-          </div><span class="readonly-caption"><Icon name="lock" size={13}/>Read-only</span></div>
+          </div></div><span class="readonly-caption"><Icon name="lock" size={13}/>Read-only</span></div>
           <Show when={mode() === 'demo'} fallback={<>
             <div class="connection-line"><Dot state={bridgeConnected() ? 'working' : 'waiting'}/>{bridgeConnected() ? 'Local bridge connected' : data.loading() ? 'Connecting local bridge…' : 'Local bridge unavailable'}</div>
             <dl class="status-facts"><div><dt>Last observation</dt><dd>{observed()}</dd></div><div><dt>Refresh interval</dt><dd>30 seconds</dd></div><div><dt>Profiles observed</dt><dd>{bridgeConnected() && data.snapshot()?.sourceHealth !== 'unavailable' ? display().profiles.length : 'Unverified'}</dd></div><div><dt>Activity coverage</dt><dd>{connected() ? 'Verified' : display().coverage === 'partial' ? 'Partial' : 'Activity unknown'}</dd></div><div><dt>Default Hermes</dt><dd>{general() ? stateLabel(general()!) : 'Unobserved'}</dd></div><div><dt>Active general sessions</dt><dd>{sessionCount(general()?.activeSessions) ?? 'Unverified'}</dd></div></dl>
             <Show when={notice()}><p class="panel-notice" role="status">{notice()}</p></Show>
-            <div class="panel-actions"><IconControl icon="refresh" label={data.loading() ? 'Refreshing status' : 'Refresh status'} disabled={data.loading()} class={data.loading() ? 'is-busy' : ''} tipAlign="start" onClick={data.refresh}/><span class="micro-note">Observation only</span></div>
+            <div class="panel-actions panel-actions-grouped"><IconControl icon="refresh" label={data.loading() ? 'Refreshing status' : 'Refresh status'} disabled={data.loading()} class={data.loading() ? 'is-busy' : ''} tipAlign="start" onClick={data.refresh}/><span class="micro-note">Observation only</span></div>
           </>}>
             <p class="source-caption">Simulated activity</p><p class="compact-copy">Local simulation. No agents or jobs are started.</p>
-            <div class="panel-actions"><IconControl icon="next" label="Next demo state" class="primary-icon" tipAlign="start" onClick={data.nextDemo}/><span class="micro-note">Preview the next state</span></div>
+            <div class="panel-actions panel-actions-grouped"><IconControl icon="next" label="Next demo state" class="primary-icon" tipAlign="start" onClick={data.nextDemo}/><span class="micro-note">Preview the next state</span></div>
           </Show>
         </Show>
         <Show when={panel() === 'help'}>

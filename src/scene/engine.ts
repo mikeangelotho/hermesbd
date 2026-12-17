@@ -180,7 +180,9 @@ export function createOffice(
   const desiredPosition = new THREE.Vector3(),
     desiredTarget = new THREE.Vector3(),
     prevCameraPos = new THREE.Vector3(),
-    prevCameraQuat = new THREE.Quaternion();
+    prevCameraQuat = new THREE.Quaternion(),
+    prevCameraMatrix = new THREE.Matrix4(),
+    prevCameraMatrixWorld = new THREE.Matrix4();
   interface RoamEntry {
     station: CampusStation;
     active: boolean;
@@ -365,10 +367,14 @@ export function createOffice(
     }
     prevCameraPos.copy(camera.position);
     prevCameraQuat.copy(camera.quaternion);
+    prevCameraMatrix.copy(camera.matrix);
+    prevCameraMatrixWorld.copy(camera.matrixWorld);
     const orbitChanged = controls.update();
     if (!orbitChanged && !flying) {
       camera.position.copy(prevCameraPos);
       camera.quaternion.copy(prevCameraQuat);
+      camera.matrix.copy(prevCameraMatrix);
+      camera.matrixWorld.copy(prevCameraMatrixWorld);
     }
     const cameraChanged = orbitChanged || flying;
     const replayMode = lastSource === 'recording' || (!!tape && tape.rate !== 1);
@@ -543,6 +549,7 @@ export function createOffice(
       controls.enableDamping = false;
       controls.update();
       controls.enableDamping = damping;
+      camera.updateMatrixWorld();
       dirty = true;
       e.preventDefault();
     }
